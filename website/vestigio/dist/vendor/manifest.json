@@ -1,0 +1,53 @@
+{
+  "entry": "ui.js",
+  "animationEntry": "motion/mini",
+  "exports": [
+    "animate",
+    "hover",
+    "press",
+    "inView",
+    "createIcons",
+    "icons"
+  ],
+  "dependencies": {
+    "lucide": {
+      "version": "1.60.0",
+      "license": "ISC"
+    },
+    "motion": {
+      "version": "14.4.0",
+      "license": "MIT"
+    },
+    "framer-motion": {
+      "version": "14.4.0",
+      "license": "MIT"
+    },
+    "motion-dom": {
+      "version": "14.4.0",
+      "license": "MIT"
+    },
+    "motion-utils": {
+      "version": "14.1.1",
+      "license": "MIT"
+    },
+    "tslib": {
+      "version": "2.8.1",
+      "license": "0BSD"
+    }
+  },
+  "bytes": 15028,
+  "gzipBytes": 6209,
+  "sha256": "d6a32eac68d517cbaad89051c3facacfbb5ddec9fd4925cade56a763ae4531d4",
+  "icons": [
+    "arrow-down",
+    "arrow-up",
+    "arrow-up-right",
+    "check",
+    "clipboard-paste",
+    "copy",
+    "lock-keyhole",
+    "minus",
+    "plus",
+    "search"
+  ]
+}

@@ -1,0 +1,24 @@
+[project]
+name = "tingao"
+version = "0.1.0"
+description = "A local YouTube transcript and Whisper transcription workspace"
+requires-python = ">=3.11,<3.14"
+dependencies = [
+  "fastapi>=0.115,<1",
+  "uvicorn>=0.32,<1",
+  "python-multipart>=0.0.20,<1",
+  "requests>=2.32,<3",
+  "youtube-transcript-api>=1.2,<2",
+  "yt-dlp[default]>=2026.3.17,<2027",
+]
+
+[project.optional-dependencies]
+whisper = ["faster-whisper>=1.2,<2", "av>=11,<17"]
+dev = ["pytest>=8,<10", "httpx>=0.28,<1"]
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

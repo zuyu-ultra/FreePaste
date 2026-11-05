@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="zh-CN" data-language="zh">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#000000">
+  <title>FreePaste — 复制过的，随时找回。</title>
+  <meta name="description" content="给 Mac 的剪贴板，多一点记忆。文字、图片、链接保存在本机，需要时，用快捷键找回。">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="FreePaste — 复制过的，随时找回。">
+  <meta property="og:description" content="给 Mac 的剪贴板，多一点记忆。文字、图片、链接保存在本机，需要时，用快捷键找回。">
+  <meta property="og:url" content="https://vestigio-for-mac.pumpkiiinnnn.chatgpt.site/">
+  <link rel="canonical" href="https://vestigio-for-mac.pumpkiiinnnn.chatgpt.site/">
+  <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+  <link rel="icon" href="assets/app-icon.png?v=1.2.7" type="image/png">
+  <link rel="apple-touch-icon" href="assets/app-icon.png?v=1.2.7">
+  <link rel="preload" href="assets/geist-sans.woff2" as="font" type="font/woff2" crossorigin>
+  <script>
+    (() => {
+      let language = navigator.language.toLowerCase().startsWith('zh') ? 'zh' : 'en';
+      try { const saved = localStorage.getItem('vestigio-language'); if (saved === 'zh' || saved === 'en') language = saved; } catch {}
+      document.documentElement.dataset.language = language;
+      document.documentElement.lang = language === 'zh' ? 'zh-CN' : 'en';
+      if (language === 'en') {
+        document.title = 'FreePaste — Copy it. Find it again.';
+        document.querySelector('meta[property="og:title"]').content = document.title;
+        for (const meta of document.querySelectorAll('meta[name="description"], meta[property="og:description"]')) meta.content = 'A little more memory for your Mac. Keep text, images, and links on your Mac. Bring them back with a shortcut.';
+      }
+    })();
+  </script>
+  <link rel="preload" href="assets/geist-mono.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="styles.css?v=20261030-freepaste">
+  <script src="app.js?v=20261030-freepaste" type="module"></script>
+</head>
+<body id="top">
+  <a class="skip-link" href="#main"><span data-lang="zh">跳转到正文</span><span data-lang="en" lang="en">Skip to content</span></a>
+  <header class="site-header shell"><div class="header-surface">
+    <a class="brand" href="#top" aria-label="FreePaste · 首页" data-aria="home"><img class="brand-symbol" src="assets/paw.svg" width="26" height="25" alt=""><span>FreePaste</span></a>
+    <nav class="primary-nav" aria-label="主导航" data-aria="navigation">
+      <a href="#features"><span data-lang="zh">使用方式</span><span data-lang="en" lang="en">How it works</span></a>
+      <a href="#local"><span data-lang="zh">本地优先</span><span data-lang="en" lang="en">Local first</span></a>
+      <a href="#faq"><span data-lang="zh">常见问题</span><span data-lang="en" lang="en">FAQ</span></a>
+    </nav>
+    <div class="header-actions">
+      <div class="language-switch" role="group" aria-label="切换语言" data-aria="language">
+        <span class="language-indicator" aria-hidden="true"></span>
+        <button type="button" data-set-language="zh" lang="zh-CN" aria-pressed="true">中文</button>
+        <button type="button" data-set-language="en" lang="en" aria-pressed="false">EN</button>
+      </div>
+      <a class="header-download" href="#download" aria-label="下载" data-aria="download"><span data-lang="zh">下载</span><span data-lang="en" lang="en">Download</span><i data-lucide="arrow-down" aria-hidden="true"></i></a>
+    </div>
+  </div></header>
+
+  <main id="main">
+    <section class="hero shell" aria-labelledby="hero-title">
+      <div class="hero-content">
+
+        <h1 id="hero-title" data-intro><span data-lang="zh">让每一次复制，<br>都有迹可循。</span><span data-lang="en" lang="en">A little more memory<br>for your clipboard.</span></h1>
+        <p class="hero-description" data-intro><span data-lang="zh">FreePaste 是 Mac 上的本地剪贴板工具。自动记住复制过的文字、图片和链接，用一个快捷键找回，再次粘贴。</span><span data-lang="en" lang="en">FreePaste remembers what you copy on your Mac. Find text, images, and links in your local clipboard history, then bring them back with a shortcut.</span></p>
+        <div class="hero-actions" data-intro>
+          <a class="button primary" href="downloads/FreePaste-1.3.0.dmg" download="FreePaste-1.3.0.dmg"><span data-lang="zh">下载 Mac 预览版</span><span data-lang="en" lang="en">Download for Mac</span><i data-lucide="arrow-down" aria-hidden="true"></i></a>
+          <a class="shortcut-link" href="#product-preview"><span data-lang="zh">看看应用</span><span data-lang="en" lang="en">See the app</span><kbd>⌘ ⇧ V</kbd></a>
+        </div>
+        <p class="hero-meta" data-intro><span>v1.3.0</span><span aria-hidden="true">/</span><span>macOS 14+</span><span aria-hidden="true">/</span><span data-lang="zh">个人预览版 · 尚未公证</span><span data-lang="en" lang="en">Personal preview · Not notarized</span></p>
+      </div>
+      <aside class="hero-aside" data-intro aria-label="最新动态" data-aria="overview">
+        <p class="eyebrow"><span data-lang="zh">最新动态</span><span data-lang="en" lang="en">WHAT’S NEW</span></p>
+        <a class="aside-note" href="#download"><span><span class="note-detail">V1.3.0</span><strong><span data-lang="zh">你好，FreePaste。</span><span data-lang="en" lang="en">Meet FreePaste. Your clipboard, remembered.</span></strong></span><i data-lucide="arrow-up-right" aria-hidden="true"></i></a>
+        <a class="aside-note" href="#features"><span><span class="note-detail"><span data-lang="zh">搜索</span><span data-lang="en" lang="en">SEARCH</span></span><strong><span data-lang="zh">正文与图片文字，都有线索。</span><span data-lang="en" lang="en">Find the words, even inside images.</span></strong></span><i data-lucide="arrow-up-right" aria-hidden="true"></i></a>
+        <a class="aside-note" href="#local"><span><span class="note-detail"><span data-lang="zh">本地优先</span><span data-lang="en" lang="en">LOCAL FIRST</span></span><strong><span data-lang="zh">你的剪贴板，留在你的 Mac。</span><span data-lang="en" lang="en">Your clipboard stays on your Mac.</span></strong></span><i data-lucide="arrow-up-right" aria-hidden="true"></i></a>
+      </aside>
+    </section>
+
+    <figure id="product-preview" class="showcase-wrap" aria-labelledby="product-caption">
+      <div class="product-stage" data-reveal>
+        <button class="product-scroll screenshot-trigger" type="button" aria-haspopup="dialog" aria-label="放大资料库截图" data-aria="screenshotRegion">
+          <img class="product-image" src="assets/freepaste-library.jpg" width="2240" height="1520" alt="FreePaste 资料库：文字、链接、图片、颜色和文件整齐保存在一起，左侧可按收藏夹整理。" data-alt="library" fetchpriority="high">
+        </button>
+      </div>
+      <figcaption id="product-caption"><span><span data-lang="zh">真实应用界面 · 演示内容</span><span data-lang="en" lang="en">The real app, with sample clips.</span></span><button class="screenshot-open text-link" type="button" aria-haspopup="dialog"><span data-lang="zh">查看大图</span><span data-lang="en" lang="en">Take a closer look</span><i data-lucide="arrow-up-right" aria-hidden="true"></i></button></figcaption>
+    </figure>
+    <dialog class="screenshot-dialog" aria-labelledby="screenshot-title">
+      <div class="screenshot-dialog-bar"><h2 id="screenshot-title"><span data-lang="zh">FreePaste 资料库</span><span data-lang="en" lang="en">The FreePaste library</span></h2><form method="dialog"><button class="screenshot-close" type="submit"><span data-lang="zh">关闭</span><span data-lang="en" lang="en">Close</span><kbd>esc</kbd></button></form></div>
+      <div class="screenshot-full" tabindex="0" role="region" aria-label="完整资料库截图，可滚动查看" data-aria="fullScreenshot"><img src="assets/freepaste-library.jpg" width="2240" height="1520" alt="FreePaste 资料库，展示文字、图片、链接和文件等演示片段。" data-alt="library"></div>
+      <p><span data-lang="zh">文字、图片、链接和文件，都在一个地方。</span><span data-lang="en" lang="en">Text, images, links, and files. All in one place.</span></p>
+    </dialog>
+    <section id="features" class="features-section shell" aria-labelledby="features-title">
+      <h2 id="features-title" class="features-intro" data-reveal><span data-lang="zh">复制之后，还有下一次。</span><span data-lang="en" lang="en">Make more of what you copy.</span></h2>
+      <article class="feature-row" data-reveal>
+        <div class="feature-visual shortcut-visual">
+          <p class="visual-caption"><span data-lang="zh">让历史回到手边</span><span data-lang="en" lang="en">YOUR HISTORY, A SHORTCUT AWAY</span></p>
+          <div class="large-keys" aria-label="Command Shift V"><kbd>⌘</kbd><kbd>⇧</kbd><kbd>V</kbd></div>
+          <a class="text-link" href="#product-preview"><span data-lang="zh">看看真实界面</span><span data-lang="en" lang="en">Explore the real app</span><i data-lucide="arrow-up-right" aria-hidden="true"></i></a>
+        </div>
+        <div class="feature-copy"><h3><span data-lang="zh">少一点回头找，<br>多一点接着做。</span><span data-lang="en" lang="en">Stay in your flow.<br>Keep your next thought.</span></h3><p><span data-lang="zh">照常复制，FreePaste 自动留下历史。用 ⌘⇧V 唤出底部抽屉，输入记得的几个字，再按回车粘贴回刚才的应用。</span><span data-lang="en" lang="en">Copy as usual. FreePaste keeps the history. Press ⌘⇧V, search for a few words you remember, and hit Return to paste into your previous app.</span></p><p><span data-lang="zh">正文、来源应用，甚至图片里的文字，都可以成为线索。</span><span data-lang="en" lang="en">Search content, source apps, and even the words inside images.</span></p></div>
+      </article>
+      <article id="local" class="feature-row reverse" data-reveal>
+        <div class="feature-visual local-visual"><i data-lucide="lock-keyhole" aria-hidden="true"></i><h3><span data-lang="zh">只在你的 Mac。</span><span data-lang="en" lang="en">Only on your Mac.</span></h3><p><span data-lang="zh">不需要账号，也不需要云端。</span><span data-lang="en" lang="en">No account. No cloud required.</span></p><div class="retention-options" aria-label="保留时间选项" data-aria="retention"><span>7d</span><span class="active">30d</span><span>90d</span><span>∞</span></div><span class="visual-caption"><span data-lang="zh">保留多久，由你决定</span><span data-lang="en" lang="en">KEEP WHAT YOU NEED</span></span></div>
+        <div class="feature-copy"><h3><span data-lang="zh">记住有用的，<br>放下不需要的。</span><span data-lang="en" lang="en">A memory you<br>can make your own.</span></h3><p><span data-lang="zh">历史记录和图片文字识别都在本机完成。随时暂停记录，或排除不希望记录的应用。</span><span data-lang="en" lang="en">Your history and image text recognition stay local. Pause recording whenever you like, or exclude the apps you choose.</span></p><p><span data-lang="zh">选择 7 天、30 天、90 天或永久保留，查看磁盘占用，清理旧记录。收藏的片段，不随历史过期。</span><span data-lang="en" lang="en">Keep clips for 7, 30, 90 days, or forever. Check disk usage and clear old history. Pinned clips stay beyond your history limit.</span></p></div>
+      </article>
+      <div class="text-grid" data-reveal>
+        <h2><span data-lang="zh">把熟悉的动作，<br>做得更顺手。</span><span data-lang="en" lang="en">Your everyday clipboard.<br>With a little more possibility.</span></h2>
+        <div class="text-grid-columns">
+          <article><h3><i data-lucide="copy" aria-hidden="true"></i><span data-lang="zh">每一条，井然有序。</span><span data-lang="en" lang="en">A place for every clip.</span></h3><p><span data-lang="zh">相同内容合为一条。文字、图片、链接与文件各有预览，重要的片段可以放进多个收藏夹。</span><span data-lang="en" lang="en">Identical copies stay together. Preview text, images, links, and files. Keep important clips in more than one collection.</span></p></article>
+          <article><h3><i data-lucide="clipboard-paste" aria-hidden="true"></i><span data-lang="zh">按照你的方式粘贴。</span><span data-lang="en" lang="en">Paste it your way.</span></h3><p><span data-lang="zh">保留原格式，或用 ⌥V 粘贴纯文本。多个片段可以合并，也可以进入队列，按顺序一条条粘贴。</span><span data-lang="en" lang="en">Keep formatting, or press ⌥V for plain text. Merge multiple clips, or put them in a queue and paste them one at a time.</span></p></article>
+          <article><h3><i data-lucide="search" aria-hidden="true"></i><span data-lang="zh">不止于找到。</span><span data-lang="en" lang="en">More than finding it.</span></h3><p><span data-lang="zh">提取图片中的中英文，编辑片段并保留原记录，导出内容，或将本地资料库完整备份。</span><span data-lang="en" lang="en">Extract Chinese or English text from images. Edit a copy while keeping the original. Export your clips or back up the local library.</span></p></article>
+        </div>
+      </div>
+    </section>
+
+    <section id="faq" class="faq-section shell" aria-labelledby="faq-title">
+      <div class="section-heading" data-reveal><h2 id="faq-title"><span data-lang="zh">常见问题</span><span data-lang="en" lang="en">Frequently asked questions</span></h2></div>
+      <div class="faq-list" data-reveal>
+        <details>
+          <summary><span data-lang="zh">我的 Mac 可以使用吗？</span><span data-lang="en" lang="en">Will it work on my Mac?</span><i data-lucide="plus" aria-hidden="true"></i></summary>
+          <div class="detail-content"><p><span data-lang="zh">需要 macOS 14 或更新版本。一个安装包支持 Apple Silicon 和 Intel。目前已在 Apple Silicon Mac 验证，Intel 设备尚未实机验证。</span><span data-lang="en" lang="en">Requires macOS 14 or later. One build supports Apple Silicon and Intel. Tested on Apple Silicon; Intel hardware testing is still pending.</span></p></div>
+        </details>
+        <details id="privacy">
+          <summary><span data-lang="zh">复制的内容保存在哪里？</span><span data-lang="en" lang="en">Where does my clipboard history go?</span><i data-lucide="plus" aria-hidden="true"></i></summary>
+          <div class="detail-content"><p><span data-lang="zh">历史记录和图片文字识别都留在本机，没有云同步。你可以暂停记录、排除应用或清空历史。普通文件默认保存引用，需要长期保留时可手动归档。</span><span data-lang="en" lang="en">History and image text recognition stay on your Mac, with no cloud sync. Pause recording, exclude apps, or clear your history whenever you like. Files are stored as references unless you archive a copy.</span></p><p><span data-lang="zh">敏感标记过滤无法识别所有未标记的密码；资料库和备份没有额外的应用级加密。</span><span data-lang="en" lang="en">Sensitive-content filters cannot detect every unmarked password. The library and backups have no additional app-level encryption.</span></p></div>
+        </details>
+        <details>
+          <summary><span data-lang="zh">如何安装和开始使用？</span><span data-lang="en" lang="en">How do I get started?</span><i data-lucide="plus" aria-hidden="true"></i></summary>
+          <div class="detail-content"><p><span data-lang="zh">打开 DMG，将 FreePaste 拖入“应用程序”，再跟随首次引导设置。剪贴板权限用于记录内容，辅助功能权限用于直接粘贴；未授权直接粘贴时，仍可复制后手动粘贴。</span><span data-lang="en" lang="en">Open the DMG, drag FreePaste to Applications, and follow setup. Clipboard access records clips; Accessibility enables direct pasting. Without Accessibility, you can still copy a clip and paste it yourself.</span></p><p><span data-lang="zh">当前为开发签名的个人预览版，尚未完成 Developer ID 公证，macOS 可能限制打开。更新需要手动下载安装。</span><span data-lang="en" lang="en">This personal preview is development-signed and not Developer ID notarized, so macOS may restrict opening it. Updates are installed manually.</span></p></div>
+        </details>
+      </div>
+    </section>
+
+    <section id="download" class="download-section shell" aria-labelledby="download-title">
+      <div class="download-main" data-reveal>
+        <div><h2 id="download-title"><span data-lang="zh">给剪贴板，<br>多一点记忆。</span><span data-lang="en" lang="en">Bring your clipboard<br>back to life.</span></h2><p class="download-description"><span data-lang="zh">从下一次复制开始，留下有用的片段。</span><span data-lang="en" lang="en">Your next good idea is worth remembering.</span></p></div>
+        <a class="button primary" href="downloads/FreePaste-1.3.0.dmg" download="FreePaste-1.3.0.dmg"><span data-lang="zh">下载 Mac 预览版</span><span data-lang="en" lang="en">Download for Mac</span><i data-lucide="arrow-down" aria-hidden="true"></i></a>
+      </div>
+      <div class="download-info"><p>v1.3.0 <span aria-hidden="true">·</span> 5.98 MiB <span aria-hidden="true">·</span> macOS 14+ <span aria-hidden="true">·</span> Apple Silicon &amp; Intel</p><p><span data-lang="zh">个人预览版 · 开发签名 · 尚未完成 Developer ID 公证</span><span data-lang="en" lang="en">Personal preview · Development-signed · Not Developer ID notarized</span></p></div>
+      <details class="release-details">
+        <summary><span data-lang="zh">版本信息与文件校验</span><span data-lang="en" lang="en">Release details &amp; checksum</span><i data-lucide="plus" aria-hidden="true"></i></summary>
+        <div class="detail-content release-content">
+          <p><span data-lang="zh">1.3.0 · Build 14：应用正式更名为 FreePaste，继续使用现有历史与设置。Mac 顶部状态栏只显示爪印图标。保留既有改进：抽屉显示粘贴目标；无法直接粘贴时，保留不抢焦点的手动粘贴提示。资料库减少卡片边框层次，内容展示更舒展；搜索高亮命中词并显示正文或图片文字的上下文，筛选条件可单独移除或一键清除。</span><span data-lang="en" lang="en">1.3.0 · Build 14: Renamed to FreePaste, with your existing history and settings preserved. The paw-only Mac menu bar keeps quick access to the library, settings, and quit. Includes previous improvements: See the paste destination in the drawer, with a quiet manual-paste message when direct paste is unavailable. Simpler library cards give content more room. Search highlights matches and reveals text or OCR context; remove individual filters or clear them together.</span></p>
+          <div class="checksum-row"><div><span class="checksum-label">SHA-256</span><code id="checksum">c88ba48007938f2f324613b351325eee4f8a4caddd7b8a29605fd385d75aa0d8</code></div><button class="copy-button" type="button" aria-label="复制 SHA-256 校验值" data-aria="copy" disabled><i data-lucide="copy" aria-hidden="true"></i></button></div>
+          <p class="copy-status" role="status" aria-live="polite"></p>
+        </div>
+      </details>
+    </section>
+  </main>
+
+  <footer class="site-footer shell"><a class="brand" href="#top" aria-label="FreePaste"><img class="brand-symbol" src="assets/paw.svg" width="26" height="23" alt=""><span>FreePaste</span></a><p><span data-lang="zh">留住片刻，继续创造。</span><span data-lang="en" lang="en">Keep a moment. Make something.</span></p><a class="back-top" href="#top"><span data-lang="zh">回到顶部</span><span data-lang="en" lang="en">Back to top</span><i data-lucide="arrow-up" aria-hidden="true"></i></a></footer>
+</body>
+</html>

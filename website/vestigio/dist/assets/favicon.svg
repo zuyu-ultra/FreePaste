@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><rect width="100" height="100" rx="22" fill="#f5f5f2"/><g transform="translate(20 23.5) scale(.09804)">
+<g fill="#242522">
+  <path d="M242 0H370Q399 0 396 28L380 118Q377 142 354 142H258Q235 142 232 118L216 28Q213 0 242 0Z"/>
+  <path id="toe" d="M114 59Q136 46 147 70L190 147Q202 168 182 180L93 238Q74 251 61 230L5 151Q-8 130 12 117Z"/>
+  <use href="#toe" transform="translate(612 0) scale(-1 1)"/>
+  <path d="M190 208H422Q434 208 440 220L550 395Q560 411 550 427L476 528Q468 540 454 540H158Q144 540 136 528L62 427Q52 411 62 395L172 220Q178 208 190 208Z"/>
+</g>
+</g></svg>

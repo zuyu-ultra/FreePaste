@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="theme-color" content="#f4f3ee">
+  <meta name="description" content="听稿：把 YouTube 视频或本地音视频转为可搜索、复制、导出的文字稿。优先提取字幕，支持本机 Whisper 转写。">
+  <title>听稿 TINGAO — 让视频成为文字</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 64 64%27%3E%3Crect width=%2764%27 height=%2764%27 rx=%2715%27 fill=%27%23242925%27/%3E%3Cpath d=%27M18 27v10m7-18v26m7-33v40m7-33v26m7-18v10%27 stroke=%27%23d5ddcb%27 stroke-width=%274%27 stroke-linecap=%27round%27/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/static/styles.css">
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">跳至工作台</a>
+  <div class="app-shell">
+    <aside class="sidebar" aria-label="主导航">
+      <a class="brand" href="/" aria-label="听稿首页">
+        <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span>
+        <span class="brand-name">听稿<span>TINGAO</span></span>
+      </a>
+      <div class="sidebar-body">
+        <span class="section-label">你的工作空间</span>
+        <button class="nav-item active" id="workspace-nav" type="button" aria-current="page">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="3.5" width="17" height="17" rx="3"/><path d="M3.5 10h17M10 10v10"/></svg>
+          工作台 <span class="nav-dot"></span>
+        </button>
+        <div class="history-heading"><span class="section-label">最近记录</span><button class="icon-button" id="clear-history" aria-label="清空本机最近记录" title="清空最近记录" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 7h14M9 7V4h6v3M7 7l1 13h8l1-13M10 11v5M14 11v5"/></svg></button></div>
+        <div class="history-list" id="history-list"><p class="history-empty">还没有文字稿<br><span>完成的转写会留在这里</span></p></div>
+      </div>
+      <div class="sidebar-footer"><span class="local-indicator"></span><span>在你的本机工作</span><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 018 0v3"/></svg></div>
+    </aside>
+
+    <div class="main-shell">
+      <header class="topbar"><div class="breadcrumb">工作空间 <span>/</span> <strong>视频转文字</strong></div><div class="connection-state" id="connection-state"><span class="status-dot"></span><span id="connection-label">连接本机服务</span></div></header>
+      <main id="main">
+        <section class="page-intro" aria-labelledby="page-title">
+          <div><p class="eyebrow"><span></span> FROM VIDEO TO WORDS</p><h1 id="page-title">视频里的每一句，<br>变成可用的文字。</h1><p class="intro-copy">留住一场访谈、一堂课，或一个值得反复思考的观点。</p></div>
+          <div class="intro-aside" aria-hidden="true"><span>听见 · 读懂 · 留下</span><div class="intro-wave"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div><span class="intro-number">WORDS THAT STAY.</span></div>
+        </section>
+
+        <section class="input-card" aria-labelledby="input-heading">
+          <div class="source-heading"><h2 id="input-heading">从这里开始</h2><div class="source-tabs" role="tablist" aria-label="内容来源"><button id="url-tab" role="tab" aria-selected="true" aria-controls="url-panel" tabindex="0" class="source-tab active" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 15l6-6M8 16l-1 1a4 4 0 01-6-6l4-4a4 4 0 016 0M16 8l1-1a4 4 0 016 6l-4 4a4 4 0 01-6 0"/></svg>YouTube 链接</button><button id="file-tab" role="tab" aria-selected="false" aria-controls="file-panel" tabindex="-1" class="source-tab" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 16V3m-4 4l4-4 4 4M4 14v5a2 2 0 002 2h12a2 2 0 002-2v-5"/></svg>本地文件</button></div></div>
+          <form id="transcribe-form">
+            <div id="url-panel" role="tabpanel" aria-labelledby="url-tab">
+              <label class="sr-only" for="video-url">YouTube 视频链接</label>
+              <div class="url-entry"><span class="youtube-icon" aria-hidden="true"><svg viewBox="0 0 30 22"><rect x="1" y="1" width="28" height="20" rx="6"/><path d="M12 6.5l8 4.5-8 4.5z"/></svg></span><input id="video-url" type="text" inputmode="url" autocomplete="url" placeholder="粘贴 YouTube 视频链接…" aria-describedby="input-hint"><button type="submit" class="primary-button" id="submit-url"><span>生成文字稿</span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14m-6-6l6 6-6 6"/></svg></button></div>
+            </div>
+            <div id="file-panel" role="tabpanel" aria-labelledby="file-tab" hidden>
+              <div class="file-entry"><label for="media-file" class="file-picker"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 3H6a2 2 0 00-2 2v14a2 2 0 002 2h12a2 2 0 002-2V9zM14 3v6h6M12 17v-5m-2 2l2-2 2 2"/></svg><span id="file-label">选择音频或视频文件</span><span class="file-size-note" id="file-size-note">最大 250 MB</span><input id="media-file" type="file" accept="audio/*,video/*,.mp3,.mp4,.m4a,.wav,.webm,.ogg,.flac,.aac,.mov,.mkv,.aiff,.aif" aria-describedby="input-hint"></label><button type="submit" class="primary-button" id="submit-file"><span>开始转写</span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14m-6-6l6 6-6 6"/></svg></button></div>
+            </div>
+            <div class="options-row"><div class="select-option" id="mode-option"><label for="transcribe-mode">提取方式</label><select id="transcribe-mode"><option value="auto">智能选择</option><option value="subtitles">仅提取字幕</option><option value="whisper">本机语音转写</option></select></div><div class="select-option"><label for="language">视频语言</label><select id="language"><option value="auto">自动选择</option><option value="zh">中文</option><option value="en">英语</option><option value="ja">日语</option><option value="ko">韩语</option><option value="es">西班牙语</option><option value="fr">法语</option><option value="de">德语</option></select></div><span class="options-spacer"></span><details id="advanced-options"><summary>进阶设置<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 6l4 4 4-4"/></svg></summary><div class="advanced-body"><label for="whisper-model">Whisper 模型</label><select id="whisper-model"><option value="tiny">Tiny · 更快，适合初稿</option><option value="base" selected>Base · 速度与准确度兼顾</option><option value="small">Small · 更准确，耗时较长</option></select><p>首次语音转写会下载所选模型，之后可在本机复用。无字幕时，智能选择会尝试语音转写。</p></div></details></div>
+          </form>
+          <p class="input-hint" id="input-hint"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 8l1.5 1.5L11 6"/><circle cx="8" cy="8" r="6"/></svg><span id="hint-copy">优先读取现成字幕，通常更快；没有字幕时使用本机 Whisper。</span></p>
+          <div class="job-status" id="job-status" role="status" aria-live="polite" hidden><div class="job-status-top"><span class="spinner" aria-hidden="true"></span><div><strong id="job-label">正在准备</strong><p id="job-message">任务已提交</p></div><span id="job-percent"></span></div><div class="progress-track" id="progress-track"><span id="job-progress"></span></div><p class="job-note">可继续浏览当前文字稿。大文件与首次模型下载需要多一点时间。</p></div>
+          <div class="error-box" id="error-box" role="alert" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v6m0 4h.01"/></svg><div><strong id="error-title"></strong><p id="error-hint"></p></div><button id="retry-button" class="small-button" type="button">重试</button></div>
+        </section>
+
+        <section class="transcript-section" aria-labelledby="transcript-heading">
+          <div class="transcript-section-top"><h2 id="transcript-heading">文字稿 <span id="transcript-count"></span></h2><span class="document-label" id="document-label">等一个值得记录的声音</span></div>
+          <div class="transcript-paper">
+            <div id="empty-state" class="empty-state"><div class="empty-document" aria-hidden="true"><svg viewBox="0 0 64 72"><path d="M14 4h25l13 13v47a4 4 0 01-4 4H14a4 4 0 01-4-4V8a4 4 0 014-4z"/><path d="M39 4v14h13M20 31h23M20 40h17M20 49h23"/></svg><span class="empty-spark">✳</span></div><h3>好内容，值得留下文字。</h3><p>让视频可阅读、可搜索，也更容易被你再次想起。</p><div class="empty-steps"><span><b>01</b> 放入视频链接</span><span class="step-line"></span><span><b>02</b> 提取或转写</span><span class="step-line"></span><span><b>03</b> 复制与导出</span></div></div>
+            <div id="result-view" hidden>
+              <div class="document-header"><div class="document-eyebrow"><span id="source-badge" class="source-badge"></span><span id="result-language"></span><span class="metadata-separator">·</span><span id="result-duration"></span></div><h3 id="result-title"></h3><div class="document-meta"><span id="result-author"></span><a id="source-link" target="_blank" rel="noopener noreferrer">打开原视频<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 3H3v10h10v-3M8 3h5v5M7 9l6-6"/></svg></a></div></div>
+              <div class="document-toolbar"><div class="view-tabs" role="tablist" aria-label="文字稿视图"><button type="button" id="paragraph-tab" class="view-tab active" role="tab" aria-selected="true" tabindex="0" aria-controls="transcript-content">段落</button><button type="button" id="timeline-tab" class="view-tab" role="tab" aria-selected="false" tabindex="-1" aria-controls="transcript-content">时间轴</button></div><div class="document-actions"><label class="timestamp-toggle"><input id="show-timestamps" type="checkbox" checked><span class="toggle-track"></span>时间戳</label><span class="toolbar-divider"></span><button id="copy-button" class="text-button" type="button"><svg viewBox="0 0 20 20" aria-hidden="true"><rect x="7" y="7" width="10" height="10" rx="2"/><path d="M13 7V5a2 2 0 00-2-2H5a2 2 0 00-2 2v6a2 2 0 002 2h2"/></svg><span id="copy-label">复制</span></button><div class="export-control"><button type="button" class="export-button" id="export-button" aria-expanded="false" aria-controls="export-menu"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2v10m-4-4l4 4 4-4M3 13v4h14v-4"/></svg>导出<svg class="chevron" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 6l4 4 4-4"/></svg></button><div id="export-menu" class="export-menu" hidden><button type="button" data-format="txt">纯文本 <span>.txt</span></button><button type="button" data-format="srt">字幕文件 <span>.srt</span></button><button type="button" data-format="md">Markdown <span>.md</span></button></div></div></div></div>
+              <div class="search-row"><label class="search-field"><svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="8.5" cy="8.5" r="5.5"/><path d="M13 13l4 4"/></svg><input id="transcript-search" type="search" placeholder="在文字稿中搜索…" aria-label="搜索文字稿" autocomplete="off"></label><span id="search-count" role="status" aria-live="polite"></span></div>
+              <div id="transcript-content" class="transcript-content" role="tabpanel" aria-labelledby="paragraph-tab"></div><div id="no-search-results" class="no-search-results" hidden>这份文字稿中没有找到匹配内容。</div><div class="document-end"><span></span>全文结束<span></span></div>
+            </div>
+          </div>
+        </section>
+        <footer class="page-footer"><p><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.5L13.5 4v4c0 3-5.5 6.5-5.5 6.5S2.5 11 2.5 8V4zM5.5 7.5L7 9l3.5-3.5"/></svg>本机处理 · 无需付费 API 密钥</p><span>字幕与音视频来自 YouTube；语音模型首次使用时联网下载。<br>本地文件在本机处理，最近记录仅保存在此浏览器。</span></footer>
+      </main>
+    </div>
+  </div>
+  <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+</body>
+</html>

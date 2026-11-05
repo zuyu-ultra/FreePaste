@@ -1,0 +1,16 @@
+{
+  "name": "vestigio-site",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build:vendor": "node scripts/build-vendor.mjs"
+  },
+  "dependencies": {
+    "lucide": "1.60.0",
+    "motion": "14.4.0"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2"
+  }
+}

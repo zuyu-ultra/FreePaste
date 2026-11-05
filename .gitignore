@@ -1,0 +1,57 @@
+.build/
+.swiftpm/
+build/
+dist/
+.DS_Store
+*.xcuserstate
+xcuserdata/
+
+# Nested project metadata and local service configuration
+website/vestigio/.git/
+website/vestigio/.openai/
+
+# Local dependencies and runtime data
+**/node_modules/
+**/.venv/
+**/__pycache__/
+**/.pytest_cache/
+**/.build/
+**/.swiftpm/
+**/.env
+**/*.log
+
+# QA captures and third-party design references are local review material
+website/vestigio/qa/
+tools/youtube-transcript/qa/*.png
+docs/**/*.png
+docs/**/*.jpg
+docs/**/*.jpeg
+docs/**/runtime-evidence.json
+docs/**/references/
+
+# The built website is curated below so only its live assets and current
+# installer are tracked, not archived installers/screenshots.
+website/vestigio/dist/**
+!website/vestigio/dist/
+!website/vestigio/dist/index.html
+!website/vestigio/dist/styles.css
+!website/vestigio/dist/app.js
+!website/vestigio/dist/assets/
+website/vestigio/dist/assets/**
+!website/vestigio/dist/assets/app-icon.png
+!website/vestigio/dist/assets/favicon.svg
+!website/vestigio/dist/assets/freepaste-library.jpg
+!website/vestigio/dist/assets/geist-mono.woff2
+!website/vestigio/dist/assets/geist-sans.woff2
+!website/vestigio/dist/assets/paw.svg
+!website/vestigio/dist/vendor/
+website/vestigio/dist/vendor/**
+!website/vestigio/dist/vendor/ui.js
+!website/vestigio/dist/vendor/README.md
+!website/vestigio/dist/vendor/manifest.json
+!website/vestigio/dist/vendor/ui.js.LEGAL.txt
+!website/vestigio/dist/vendor/licenses/
+!website/vestigio/dist/vendor/licenses/**
+!website/vestigio/dist/downloads/
+website/vestigio/dist/downloads/**
+!website/vestigio/dist/downloads/FreePaste-1.3.0.dmg
