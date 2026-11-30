@@ -126,3 +126,7 @@ The local database and backups are not encrypted by the app. This personal build
 FreePaste 是同一个本地应用的品牌与界面更新。应用标识 `local.joey.mica`、数据目录 `~/Library/Application Support/Mica/`、`.micabackup` 备份格式及内部 Swift target 保持兼容；更新会继续使用原资料库。
 
 更新时先退出 Vestigio / Mica，将 `FreePaste.app` 放入“应用程序”，再移走旧的 `Vestigio.app` / `Mica.app`。应用文件改名不会自动移除旧版本，请避免同时运行两个实例。保留 `Application Support/Mica` 数据目录；删除旧的 `.app` 不会删除资料库。系统若要求重新确认权限，按提示授权即可。
+
+## 许可证
+
+项目自有源码采用 [MIT License](LICENSE)；第三方组件和字体遵循各自附带的许可证。

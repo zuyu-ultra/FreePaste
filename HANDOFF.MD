@@ -38,3 +38,8 @@
 - 官网版本 13 已发布成功，commit `10a3f5d1359c603fe15a4c398f06c574c76ff1a5`；deployment `appgdep_6ae4baa83c148191b9349360829ac14a`。仍使用原私有官网地址。
 - 约 56MiB 的归档用 save+deploy 合并操作时曾未返回 structuredContent。必须先输出完整结果，并在存在 structuredContent 时才序列化保存，避免丢失错误信息。
 - 遇到不明确结果，先 list_site_versions 按源码 commit 核对，不能直接重复建版本。本轮拆为 save_site_version 上传，再对返回的版本 ID 执行 deploy_private_site_version 成功。上传较慢时等待并持续反馈，不把已经构建的本地产物误称为已上线。
+
+## GitHub 开源注意事项
+
+- 官网曾是嵌套 Git 仓库，现作为主仓库普通目录管理；不要重新加入 gitlink。官网静态资源位于被全局忽略的 dist，新增必需文件时需检查根目录 .gitignore 的例外规则。
+- 发布前检查完整 Git 历史、第三方许可和个人数据；仅删除当前文件不能从 Git 历史移除敏感内容。
