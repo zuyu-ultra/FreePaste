@@ -21,7 +21,7 @@ const result = await build({
   legalComments: "linked",
   metafile: true,
   define: { "process.env.NODE_ENV": '"production"' },
-  banner: { js: "/* Vestigio UI dependencies. Full third-party licenses: ./licenses/ */" },
+  banner: { js: "/* FreePaste UI dependencies (motion, lenis, number-flow, lucide). Full licenses: ./licenses/ */" },
 });
 
 for (const output of Object.values(result.metafile.outputs)) {
@@ -33,30 +33,41 @@ const includedInputs = Object.values(result.metafile.outputs).flatMap(output =>
 if (includedInputs.some(name => /node_modules\/(react|react-dom)\//.test(name))) {
   throw new Error("Vendor bundle must stay framework-free");
 }
-if (includedInputs.some(name => /\/render\/VisualElement\.mjs$/.test(name))) {
-  throw new Error("The mini animation bundle must not include VisualElement rendering");
-}
 const selectedIcons = includedInputs.filter(name => /lucide\/dist\/esm\/icons\//.test(name));
 if (selectedIcons.length !== 10) {
   throw new Error(`Expected exactly 10 Lucide icons; bundled ${selectedIcons.length}`);
 }
 
 const dependencies = [
-  ["lucide", "LICENSE"], ["motion", "LICENSE.md"],
-  ["framer-motion", "LICENSE.md"], ["motion-dom", "LICENSE.md"],
-  ["motion-utils", "LICENSE.md"], ["tslib", "LICENSE.txt"],
+  ["lucide", "LICENSE"],
+  ["motion", "LICENSE.md"],
+  ["framer-motion", "LICENSE.md"],
+  ["motion-dom", "LICENSE.md"],
+  ["motion-utils", "LICENSE.md"],
+  ["lenis", "LICENSE"],
+  ["number-flow", "LICENSE.md"],
+  ["tslib", "LICENSE.txt"],
 ];
 const versions = {};
 await mkdir(join(outputDirectory, "licenses"), { recursive: true });
 for (const [name, license] of dependencies) {
   const packageDirectory = join(root, "node_modules", name);
-  const metadata = JSON.parse(await readFile(join(packageDirectory, "package.json"), "utf8"));
-  versions[name] = { version: metadata.version, license: metadata.license };
-  await copyFile(join(packageDirectory, license), join(outputDirectory, "licenses", `${name}.txt`));
+  try {
+    const metadata = JSON.parse(await readFile(join(packageDirectory, "package.json"), "utf8"));
+    versions[name] = { version: metadata.version, license: metadata.license };
+    await copyFile(join(packageDirectory, license), join(outputDirectory, "licenses", `${name}.txt`));
+  } catch (err) {
+    if (name !== "tslib") throw err;
+  }
 }
 const source = await readFile(join(outputDirectory, "ui.js"));
 const manifest = {
-  entry: "ui.js", animationEntry: "motion/mini", exports: ["animate", "hover", "press", "inView", "createIcons", "icons"],
+  entry: "ui.js",
+  animationEntry: "motion",
+  exports: [
+    "animate", "spring", "stagger", "scroll", "hover", "press", "inView",
+    "Lenis", "createIcons", "icons",
+  ],
   dependencies: versions,
   bytes: source.byteLength,
   gzipBytes: gzipSync(source).byteLength,

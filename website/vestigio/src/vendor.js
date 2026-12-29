@@ -1,9 +1,11 @@
-// Framework-free, deliberately selected runtime imports. Do not import lucide's
-// full `icons` object: keeping this list explicit makes tree shaking effective.
-// All page effects use raw transform/opacity keyframes. The mini WAAPI engine
-// avoids persistent VisualElement styles and keeps CSS in control after cleanup.
-import { animate } from "motion/mini";
-import { hover, press, inView } from "motion";
+// Framework-free open-source UI & micro-interaction runtime bundle:
+// - motion (MIT): spring physics, scroll-linked animation, stagger, gestures
+// - lenis (MIT): smooth inertial scrolling
+// - number-flow (MIT): rolling odometer digit transitions (<number-flow>)
+// - lucide (ISC): deliberately selected icon set
+import { animate, spring, stagger, scroll, hover, press, inView } from "motion";
+import Lenis from "lenis";
+import "number-flow";
 import {
   createIcons, ArrowDown, ArrowUpRight, Search, ClipboardPaste, LockKeyhole,
   Plus, Minus, Check, Copy, ArrowUp,
@@ -14,4 +16,8 @@ const icons = Object.freeze({
   Plus, Minus, Check, Copy, ArrowUp,
 });
 
-export { animate, hover, press, inView, createIcons, icons };
+export {
+  animate, spring, stagger, scroll, hover, press, inView,
+  Lenis,
+  createIcons, icons,
+};

@@ -45,4 +45,17 @@ final class PasteFeedbackPanelTests: XCTestCase, @unchecked Sendable {
         XCTAssertNil(controller.currentID)
         XCTAssertNil(controller.panel)
     }
+    @MainActor func testFeedbackAutoDismissesAfterThreeSecondDefaultLifetime() async throws {
+        _ = NSApplication.shared
+        guard let screen = NSScreen.main ?? NSScreen.screens.first else { throw XCTSkip("A display is required") }
+        XCTAssertEqual(PasteFeedbackController().defaultLifetime, .seconds(3))
+        let controller = PasteFeedbackController(lifetime: .milliseconds(120))
+        defer { controller.dismiss() }
+        let feedback = PasteFeedback(kind: .information, title: "Copied — press ⌘V", message: "Direct paste is unavailable.", actionTitle: "Open clipboard", destinationName: nil)
+        controller.show(feedback, on: screen, chinese: false, reopen: {})
+        XCTAssertNotNil(controller.panel)
+        try await Task.sleep(for: .milliseconds(250))
+        XCTAssertNil(controller.panel)
+        XCTAssertNil(controller.currentID)
+    }
 }

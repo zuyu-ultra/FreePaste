@@ -17,8 +17,8 @@ if [[ -e "$MICA_APP" ]]; then
 fi
 ditto "$MICA_OUTPUT/DerivedData/Build/Products/Release/Mica.app" "$MICA_APP"
 cp "$MICA_ROOT/Resources/AppIcon.icns" "$MICA_APP/Contents/Resources/AppIcon.icns"
-xattr -cr "$MICA_APP"
-MICA_SIGN_ID="${MICA_SIGN_ID:--}"
+/usr/bin/xattr -cr "$MICA_APP"
+MICA_SIGN_ID="${MICA_SIGN_ID:-Apple Development: zhuyu wang (AST6B57TM6)}"
 codesign --force --options runtime --sign "$MICA_SIGN_ID" "$MICA_APP"
 codesign --verify --deep --strict "$MICA_APP"
 lipo -info "$MICA_APP/Contents/MacOS/Mica"

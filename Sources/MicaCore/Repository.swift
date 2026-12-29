@@ -1,928 +1,640 @@
 import Foundation
 import CryptoKit
 import CSQLite
+import Darwin
 import UniformTypeIdentifiers
 
 public enum RepositoryError: LocalizedError, Sendable {
     case database(String), invalidData(String), missingItem, missingFile(String), unsafePath, incompatibleBackup
     public var errorDescription: String? {
         switch self {
-        case .database(let message): "Database: \(message)"
-        case .invalidData(let message): "Invalid data: \(message)"
-        case .missingItem: "This item no longer exists."
-        case .missingFile(let name): "File unavailable: \(name)"
-        case .unsafePath: "Unsafe resource path or symbolic link."
-        case .incompatibleBackup: "This backup is damaged or was created by an incompatible version of FreePaste."
+        case .database(let m): "Database: \(m)"; case .invalidData(let m): "Invalid data: \(m)"
+        case .missingItem: "This item no longer exists."; case .missingFile(let n): "File unavailable: \(n)"
+        case .unsafePath: "Unsafe resource path or symbolic link."; case .incompatibleBackup: "This backup is damaged or was created by an incompatible version of FreePaste."
         }
     }
 }
 
-private enum SQLValue {
-    case text(String), integer(Int64), real(Double), blob(Data), null
-    var string: String { if case .text(let v) = self { return v }; return "" }
-    var int: Int64 { if case .integer(let v) = self { return v }; return 0 }
-    var double: Double? {
-        switch self { case .real(let value): value; case .integer(let value): Double(value); default: nil }
-    }
-    var data: Data { if case .blob(let v) = self { return v }; return Data() }
-}
+private enum Bind { case text(String), int(Int64), real(Double), blob(Data), null }
 
-// Instances are confined to MicaRepository. Sendable also permits actor teardown.
-private final class Database: @unchecked Sendable {
-    private(set) var handle: OpaquePointer?
+private final class SQLiteDB: @unchecked Sendable {
+    private(set) var handle: OpaquePointer?; private var cache: [String: OpaquePointer] = [:]
+    private let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+
     init(url: URL, readOnly: Bool = false) throws {
-        let flags = readOnly ? SQLITE_OPEN_READONLY : SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE
-        guard sqlite3_open_v2(url.path, &handle, flags | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK else {
-            let message = handle.map { String(cString: sqlite3_errmsg($0)) } ?? "Cannot open database"
-            if let handle { sqlite3_close(handle) }; handle = nil
-            throw RepositoryError.database(message)
+        guard sqlite3_open_v2(url.path, &handle, (readOnly ? SQLITE_OPEN_READONLY : SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE) | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK else {
+            let m = handle.map { String(cString: sqlite3_errmsg($0)) } ?? "Cannot open database"; close(); throw RepositoryError.database(m)
         }
         sqlite3_busy_timeout(handle, 5000)
-        if !readOnly {
-            try execute("PRAGMA journal_mode=WAL")
-            try execute("PRAGMA foreign_keys=ON")
-            try execute("PRAGMA synchronous=NORMAL")
-        }
+        for p in ["temp_store=MEMORY", "cache_size=-16000", "mmap_size=268435456"] + (readOnly ? [] : ["journal_mode=WAL", "foreign_keys=ON", "synchronous=NORMAL"]) { try exec("PRAGMA \(p)") }
     }
-    deinit { if let handle { sqlite3_close(handle) } }
-    func close() { if let handle { sqlite3_close(handle) }; handle = nil }
-    private func prepare(_ sql: String, _ bindings: [SQLValue]) throws -> OpaquePointer {
-        var statement: OpaquePointer?
-        guard sqlite3_prepare_v2(handle, sql, -1, &statement, nil) == SQLITE_OK, let statement else {
-            throw RepositoryError.database(handle.map { String(cString: sqlite3_errmsg($0)) } ?? "Database closed")
+    deinit { close() }
+    func close() { cache.values.forEach { sqlite3_finalize($0) }; cache.removeAll(); if let h = handle { sqlite3_close(h) }; handle = nil }
+    private func errmsg() -> String { handle.map { String(cString: sqlite3_errmsg($0)) } ?? "Database closed" }
+    private func prepare(_ sql: String, _ binds: [Bind], cached: Bool) throws -> OpaquePointer {
+        let s: OpaquePointer
+        if cached, let c = cache[sql] { s = c; sqlite3_reset(c); sqlite3_clear_bindings(c) } else {
+            var raw: OpaquePointer?; guard sqlite3_prepare_v2(handle, sql, -1, &raw, nil) == SQLITE_OK, let raw else { throw RepositoryError.database(errmsg()) }
+            s = raw; if cached { cache[sql] = s }
         }
-        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
-        for (offset, value) in bindings.enumerated() {
-            let index = Int32(offset + 1)
-            let result: Int32
-            switch value {
-            case .text(let text): result = sqlite3_bind_text(statement, index, text, -1, transient)
-            case .integer(let value): result = sqlite3_bind_int64(statement, index, value)
-            case .real(let value): result = sqlite3_bind_double(statement, index, value)
-            case .blob(let data): result = data.withUnsafeBytes { sqlite3_bind_blob(statement, index, $0.baseAddress, Int32(data.count), transient) }
-            case .null: result = sqlite3_bind_null(statement, index)
+        for (i, v) in binds.enumerated() {
+            let idx = Int32(i + 1)
+            let rc: Int32 = switch v {
+            case .text(let x): sqlite3_bind_text(s, idx, x, -1, transient); case .int(let x): sqlite3_bind_int64(s, idx, x)
+            case .real(let x): sqlite3_bind_double(s, idx, x); case .null: sqlite3_bind_null(s, idx)
+            case .blob(let x): x.withUnsafeBytes { sqlite3_bind_blob(s, idx, $0.baseAddress, Int32(x.count), transient) }
             }
-            guard result == SQLITE_OK else { sqlite3_finalize(statement); throw RepositoryError.database("Parameter binding failed") }
+            guard rc == SQLITE_OK else { if !cached { sqlite3_finalize(s) }; throw RepositoryError.database("Parameter binding failed") }
         }
-        return statement
+        return s
     }
-    func execute(_ sql: String, _ bindings: [SQLValue] = []) throws {
-        let statement = try prepare(sql, bindings); defer { sqlite3_finalize(statement) }
-        let result = sqlite3_step(statement)
-        guard result == SQLITE_DONE || result == SQLITE_ROW else { throw RepositoryError.database(String(cString: sqlite3_errmsg(handle))) }
+    private func release(_ s: OpaquePointer, _ cached: Bool) { if cached { sqlite3_reset(s); sqlite3_clear_bindings(s) } else { sqlite3_finalize(s) } }
+    func exec(_ sql: String, _ binds: [Bind] = [], cached: Bool = true) throws {
+        let s = try prepare(sql, binds, cached: cached); defer { release(s, cached) }
+        let rc = sqlite3_step(s); guard rc == SQLITE_DONE || rc == SQLITE_ROW else { throw RepositoryError.database(errmsg()) }
     }
-    func rows(_ sql: String, _ bindings: [SQLValue] = []) throws -> [[String: SQLValue]] {
-        let statement = try prepare(sql, bindings); defer { sqlite3_finalize(statement) }
-        var rows: [[String: SQLValue]] = []
-        while true {
-            let result = sqlite3_step(statement)
-            if result == SQLITE_DONE { break }
-            guard result == SQLITE_ROW else { throw RepositoryError.database(String(cString: sqlite3_errmsg(handle))) }
-            var row: [String: SQLValue] = [:]
-            for column in 0..<sqlite3_column_count(statement) {
-                let key = String(cString: sqlite3_column_name(statement, column))
-                switch sqlite3_column_type(statement, column) {
-                case SQLITE_TEXT: row[key] = .text(String(cString: sqlite3_column_text(statement, column)))
-                case SQLITE_INTEGER: row[key] = .integer(sqlite3_column_int64(statement, column))
-                case SQLITE_FLOAT: row[key] = .real(sqlite3_column_double(statement, column))
-                case SQLITE_BLOB:
-                    let count = Int(sqlite3_column_bytes(statement, column))
-                    row[key] = sqlite3_column_blob(statement, column).map { .blob(Data(bytes: $0, count: count)) } ?? .blob(Data())
-                default: row[key] = .null
-                }
-            }
-            rows.append(row)
-        }
-        return rows
+    func query<T>(_ sql: String, _ binds: [Bind] = [], cached: Bool = true, read: (OpaquePointer) throws -> T) throws -> [T] {
+        let s = try prepare(sql, binds, cached: cached); defer { release(s, cached) }
+        var out: [T] = []; while true { let rc = sqlite3_step(s); if rc == SQLITE_DONE { break }; guard rc == SQLITE_ROW else { throw RepositoryError.database(errmsg()) }; out.append(try read(s)) }; return out
     }
-    func transaction<T>(_ work: () throws -> T) throws -> T {
-        try execute("BEGIN IMMEDIATE")
-        do { let result = try work(); try execute("COMMIT"); return result }
-        catch { try? execute("ROLLBACK"); throw error }
-    }
+    func scalarInt(_ sql: String, _ binds: [Bind] = []) throws -> Int64 { try query(sql, binds) { sqlite3_column_int64($0, 0) }.first ?? 0 }
+    func scalarText(_ sql: String, _ binds: [Bind] = []) throws -> String? { try query(sql, binds) { Self.text($0, 0) }.first }
+    func dataVersion() -> Int64 { (try? scalarInt("PRAGMA data_version")) ?? -1 }
+    func changes() -> Int { Int(sqlite3_changes(handle)) }
+    static func text(_ s: OpaquePointer, _ c: Int32) -> String { sqlite3_column_text(s, c).map { String(cString: $0) } ?? "" }
+    static func int(_ s: OpaquePointer, _ c: Int32) -> Int64 { sqlite3_column_int64(s, c) }
+    static func optDouble(_ s: OpaquePointer, _ c: Int32) -> Double? { sqlite3_column_type(s, c) == SQLITE_NULL ? nil : sqlite3_column_double(s, c) }
+    static func blob(_ s: OpaquePointer, _ c: Int32) -> Data { let n = Int(sqlite3_column_bytes(s, c)); return sqlite3_column_blob(s, c).map { Data(bytes: $0, count: n) } ?? Data() }
+    func transaction<T>(_ work: () throws -> T) throws -> T { try exec("BEGIN IMMEDIATE"); do { let r = try work(); try exec("COMMIT"); return r } catch { try? exec("ROLLBACK"); throw error } }
     func copy(to url: URL) throws {
-        let destination = try Database(url: url)
-        guard let backup = sqlite3_backup_init(destination.handle, "main", handle, "main") else { throw RepositoryError.database("Cannot begin backup") }
-        let result = sqlite3_backup_step(backup, -1)
-        let finish = sqlite3_backup_finish(backup)
-        guard result == SQLITE_DONE, finish == SQLITE_OK else { throw RepositoryError.database("Cannot complete backup") }
-        try destination.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-        try destination.execute("PRAGMA journal_mode=DELETE")
-        destination.close()
-        // macOS SQLite may keep empty persistent WAL sidecars after close. The
-        // checkpoint above has merged all pages into the standalone database.
-        for suffix in ["-wal", "-shm"] {
-            let sidecar = URL(fileURLWithPath: url.path + suffix)
-            if FileManager.default.fileExists(atPath: sidecar.path) { try FileManager.default.removeItem(at: sidecar) }
-        }
+        let dst = try SQLiteDB(url: url); guard let b = sqlite3_backup_init(dst.handle, "main", handle, "main") else { throw RepositoryError.database("Cannot begin backup") }
+        let s = sqlite3_backup_step(b, -1), f = sqlite3_backup_finish(b); guard s == SQLITE_DONE, f == SQLITE_OK else { throw RepositoryError.database("Cannot complete backup") }
+        try dst.exec("PRAGMA wal_checkpoint(TRUNCATE)"); try dst.exec("PRAGMA journal_mode=DELETE"); dst.close()
+        for ext in ["-wal", "-shm"] where FileManager.default.fileExists(atPath: url.path + ext) { try FileManager.default.removeItem(atPath: url.path + ext) }
     }
     func migrate() throws {
-        let version = try rows("PRAGMA user_version").first?["user_version"]?.int ?? 0
-        guard version <= 2 else { throw RepositoryError.invalidData("Database belongs to a newer FreePaste version") }
-        if version == 0 {
+        let v = try scalarInt("PRAGMA user_version"); guard v <= 2 else { throw RepositoryError.invalidData("Database belongs to a newer FreePaste version") }
+        if v == 0 {
             try transaction {
-                try execute("CREATE TABLE clips (id TEXT PRIMARY KEY, fingerprint TEXT UNIQUE NOT NULL, kind TEXT NOT NULL, source TEXT NOT NULL, copied REAL NOT NULL, metadata BLOB NOT NULL, search_text TEXT NOT NULL)")
-                try execute("CREATE INDEX clips_copied ON clips(copied DESC)")
-                try execute("CREATE INDEX clips_source ON clips(source)")
-                try execute("CREATE VIRTUAL TABLE clips_fts USING fts5(id UNINDEXED, body, tokenize='trigram')")
-                try execute("CREATE TABLE boards (id TEXT PRIMARY KEY, name TEXT NOT NULL, color TEXT NOT NULL, position INTEGER NOT NULL)")
-                try execute("CREATE TABLE memberships (clip TEXT NOT NULL REFERENCES clips(id) ON DELETE CASCADE, board TEXT NOT NULL REFERENCES boards(id) ON DELETE CASCADE, position INTEGER NOT NULL, PRIMARY KEY(clip,board))")
-                try execute("CREATE INDEX memberships_board ON memberships(board,position)")
-                try execute("PRAGMA user_version=1")
+                for s in ["CREATE TABLE clips (id TEXT PRIMARY KEY, fingerprint TEXT UNIQUE NOT NULL, kind TEXT NOT NULL, source TEXT NOT NULL, copied REAL NOT NULL, metadata BLOB NOT NULL, search_text TEXT NOT NULL)",
+                          "CREATE INDEX clips_copied ON clips(copied DESC)", "CREATE INDEX clips_source ON clips(source)", "CREATE VIRTUAL TABLE clips_fts USING fts5(id UNINDEXED, body, tokenize='trigram')",
+                          "CREATE TABLE boards (id TEXT PRIMARY KEY, name TEXT NOT NULL, color TEXT NOT NULL, position INTEGER NOT NULL)",
+                          "CREATE TABLE memberships (clip TEXT NOT NULL REFERENCES clips(id) ON DELETE CASCADE, board TEXT NOT NULL REFERENCES boards(id) ON DELETE CASCADE, position INTEGER NOT NULL, PRIMARY KEY(clip,board))",
+                          "CREATE INDEX memberships_board ON memberships(board,position)", "PRAGMA user_version=1"] { try exec(s) }
             }
         }
-        if version < 2 {
-            try transaction {
-                // Usage has its own timestamp: reusing a clip must not rewrite
-                // when or where it was originally copied.
-                try execute("ALTER TABLE clips ADD COLUMN last_used REAL")
-                try execute("CREATE INDEX clips_recent ON clips(MAX(copied,COALESCE(last_used,copied)) DESC,id)")
-                try execute("PRAGMA user_version=2")
-            }
-        }
-        // This derived index is compatible with existing version-1 libraries and
-        // backups. It keeps startup OCR batches independent of library size.
-        try execute("CREATE INDEX IF NOT EXISTS clips_pending_ocr ON clips(json_extract(CAST(metadata AS TEXT), '$.createdAt'), id) WHERE kind='image' AND json_extract(CAST(metadata AS TEXT), '$.ocrState')='pending'")
+        if v < 2 { try transaction { try exec("ALTER TABLE clips ADD COLUMN last_used REAL"); try exec("CREATE INDEX clips_recent ON clips(MAX(copied,COALESCE(last_used,copied)) DESC,id)"); try exec("PRAGMA user_version=2") } }
+        try exec("CREATE INDEX IF NOT EXISTS clips_pending_ocr ON clips(json_extract(CAST(metadata AS TEXT), '$.createdAt'), id) WHERE kind='image' AND json_extract(CAST(metadata AS TEXT), '$.ocrState')='pending'")
     }
 }
 
-private struct BackupManifest: Codable {
-    var version: Int
-    var createdAt: Date
-    var files: [String: String]
+/// Native CoreFoundation Pinyin & initials indexer with run-level caching (0 ns overhead on ASCII).
+public enum PinyinCoder {
+    public struct Encoded: Equatable, Sendable { public let full, starts, initials: [UInt8] }
+    private static func isCJK(_ v: UInt32) -> Bool { (0x4E00...0x9FFF).contains(v) || (0x3400...0x4DBF).contains(v) || (0xF900...0xFAFF).contains(v) }
+    public static func isASCIIAlpha(_ b: [UInt8]) -> Bool { b.count >= 2 && b.allSatisfy { $0 >= 97 && $0 <= 122 } }
+
+    public static func encode(_ s: String, cache: inout [String: Encoded]) -> Encoded {
+        guard s.utf8.contains(where: { $0 >= 0xE3 }) else { return .init(full: [], starts: [], initials: []) }
+        var full: [UInt8] = [], starts: [UInt8] = [], initials: [UInt8] = [], run = ""
+        func flush() {
+            guard !run.isEmpty else { return }
+            let enc: Encoded = cache[run] ?? {
+                let m = NSMutableString(string: run)
+                CFStringTransform(m, nil, kCFStringTransformMandarinLatin, false)
+                CFStringTransform(m, nil, kCFStringTransformStripDiacritics, false)
+                var f: [UInt8] = [], st: [UInt8] = [], ini: [UInt8] = []
+                for syl in (m as String).lowercased().split(whereSeparator: { !$0.isASCII || !$0.isLetter }) {
+                    guard let first = syl.utf8.first else { continue }
+                    ini.append(first)
+                    for (idx, b) in syl.utf8.enumerated() { f.append(b); st.append(idx == 0 ? 1 : 0) }
+                }
+                let e = Encoded(full: f, starts: st, initials: ini); cache[run] = e; return e
+            }()
+            if !enc.full.isEmpty {
+                if !full.isEmpty { full.append(10); starts.append(0); initials.append(10) }
+                full.append(contentsOf: enc.full); starts.append(contentsOf: enc.starts); initials.append(contentsOf: enc.initials)
+            }
+            run.removeAll(keepingCapacity: true)
+        }
+        for sc in s.unicodeScalars { if isCJK(sc.value) { run.unicodeScalars.append(sc) } else { flush() } }
+        flush()
+        return .init(full: full, starts: starts, initials: initials)
+    }
+
+    public static func matches(_ encoded: Encoded, needle: [UInt8]) -> Bool {
+        guard !encoded.full.isEmpty, isASCIIAlpha(needle) else { return false }
+        if containsBytes(encoded.initials, needle) { return true }
+        return containsAtSyllableStart(encoded.full, starts: encoded.starts, needle: needle)
+    }
+
+    static func containsBytes(_ hay: [UInt8], _ needle: [UInt8]) -> Bool {
+        needle.isEmpty || (needle.count <= hay.count && hay.withUnsafeBufferPointer { h in needle.withUnsafeBufferPointer { n in memmem(h.baseAddress, h.count, n.baseAddress, n.count) != nil } })
+    }
+
+    static func containsAtSyllableStart(_ hay: [UInt8], starts: [UInt8], needle: [UInt8]) -> Bool {
+        guard needle.count <= hay.count, !needle.isEmpty else { return false }
+        return hay.withUnsafeBufferPointer { h in
+            needle.withUnsafeBufferPointer { n in
+                guard let base = h.baseAddress, let np = n.baseAddress else { return false }
+                var off = 0
+                while off + needle.count <= hay.count {
+                    guard let found = memmem(base.advanced(by: off), hay.count - off, np, needle.count) else { return false }
+                    let pos = base.distance(to: found.assumingMemoryBound(to: UInt8.self))
+                    if starts[pos] == 1 { return true }
+                    off = pos + 1
+                }
+                return false
+            }
+        }
+    }
 }
+
+/// Synchronized in-memory inverted bigram + Pinyin + recency index with C `memmem` verification.
+private struct HotIndex {
+    struct Entry {
+        var idString: String; var copiedEpoch, activityEpoch: Double; var item: ClipItem
+        var foldedBytes, foldedSource: [UInt8]; var pinyin, sourcePinyin: PinyinCoder.Encoded
+    }
+    var dataVersion: Int64, entries: [Entry?] = [], idToSlot: [UUID: Int32] = [:], recencyOrder: [Int32] = []
+    var bigrams: [UInt64: [Int32]] = [:], unigrams: [UInt32: [Int32]] = [:], boardMembers: [UUID: [UUID]] = [:], pinyinCache: [String: PinyinCoder.Encoded] = [:], liveCount = 0, slotsInRecencyOrder = true
+
+    static func foldBytes(_ s: String) -> [UInt8] {
+        if s.utf8.allSatisfy({ $0 < 128 }) { var b = Array(s.utf8); for i in b.indices where b[i] >= 65 && b[i] <= 90 { b[i] &+= 32 }; return b }
+        return Array(s.lowercased().utf8)
+    }
+    private mutating func makeEntry(_ item: ClipItem, copiedEpoch: Double, searchText: String) -> Entry {
+        let bytes = Self.foldBytes(searchText), act = max(copiedEpoch, item.lastUsedAt?.timeIntervalSince1970 ?? copiedEpoch)
+        let src = item.sourceName + "\n" + item.sourceBundleID
+        return .init(idString: item.id.uuidString, copiedEpoch: copiedEpoch, activityEpoch: act, item: item,
+                     foldedBytes: bytes, foldedSource: Self.foldBytes(src),
+                     pinyin: PinyinCoder.encode(searchText, cache: &pinyinCache),
+                     sourcePinyin: PinyinCoder.encode(item.sourceName, cache: &pinyinCache))
+    }
+    private mutating func indexTerms(_ slot: Int32, _ entry: Entry) {
+        var u: Set<UInt32> = [], b: Set<UInt64> = []
+        func scan(_ bytes: [UInt8], unigram: Bool) {
+            var prev: UInt32?
+            for sc in String(decoding: bytes, as: UTF8.self).unicodeScalars {
+                let v = sc.value
+                if unigram, v >= 128, u.insert(v).inserted { unigrams[v, default: []].append(slot) }
+                if let p = prev, p != 10, v != 10, b.insert((UInt64(p) << 32) | UInt64(v)).inserted { bigrams[(UInt64(p) << 32) | UInt64(v), default: []].append(slot) }
+                prev = v
+            }
+        }
+        scan(entry.foldedBytes, unigram: true)
+        if !entry.pinyin.full.isEmpty { scan(entry.pinyin.full, unigram: false); scan(entry.pinyin.initials, unigram: false) }
+    }
+    private func precedes(_ a: Int32, _ b: Int32) -> Bool {
+        guard let ea = entries[Int(a)], let eb = entries[Int(b)] else { return a < b }
+        return ea.activityEpoch != eb.activityEpoch ? ea.activityEpoch > eb.activityEpoch : ea.idString < eb.idString
+    }
+    private mutating func reposition(_ slot: Int32) {
+        if let i = recencyOrder.firstIndex(of: slot) { recencyOrder.remove(at: i) }
+        var lo = 0, hi = recencyOrder.count; while lo < hi { let m = (lo + hi) >> 1; if precedes(recencyOrder[m], slot) { lo = m + 1 } else { hi = m } }; recencyOrder.insert(slot, at: lo)
+    }
+    mutating func bulkLoad(_ raw: [(ClipItem, Double, String)]) {
+        let sorted = raw.sorted { let a = max($0.1, $0.0.lastUsedAt?.timeIntervalSince1970 ?? $0.1), b = max($1.1, $1.0.lastUsedAt?.timeIntervalSince1970 ?? $1.1); return a != b ? a > b : $0.0.id.uuidString < $1.0.id.uuidString }
+        entries.reserveCapacity(sorted.count); recencyOrder.reserveCapacity(sorted.count); idToSlot.reserveCapacity(sorted.count)
+        for (i, (item, copied, search)) in sorted.enumerated() {
+            let slot = Int32(i), entry = makeEntry(item, copiedEpoch: copied, searchText: search)
+            entries.append(entry); idToSlot[item.id] = slot; recencyOrder.append(slot); indexTerms(slot, entry)
+        }
+        liveCount = sorted.count; slotsInRecencyOrder = true
+    }
+    mutating func upsert(_ item: ClipItem, copiedEpoch: Double, searchText: String) {
+        let entry = makeEntry(item, copiedEpoch: copiedEpoch, searchText: searchText); slotsInRecencyOrder = false
+        let slot: Int32
+        if let existing = idToSlot[item.id] { slot = existing; let old = entries[Int(slot)]?.foldedBytes; entries[Int(slot)] = entry; if old != entry.foldedBytes { indexTerms(slot, entry) } }
+        else { slot = Int32(entries.count); entries.append(entry); idToSlot[item.id] = slot; liveCount += 1; indexTerms(slot, entry) }
+        reposition(slot)
+    }
+    mutating func remove(_ id: UUID) { guard let slot = idToSlot.removeValue(forKey: id) else { return }; entries[Int(slot)] = nil; liveCount -= 1; if let i = recencyOrder.firstIndex(of: slot) { recencyOrder.remove(at: i) } }
+    mutating func recordUse(_ id: UUID, at date: Date) {
+        guard let slot = idToSlot[id], var e = entries[Int(slot)] else { return }
+        let updated = max(e.item.lastUsedAt ?? date, date); e.item.lastUsedAt = updated; e.activityEpoch = max(e.copiedEpoch, updated.timeIntervalSince1970)
+        entries[Int(slot)] = e; slotsInRecencyOrder = false; reposition(slot)
+    }
+    func search(_ q: SearchQuery) -> [ClipItem] {
+        let limit = max(1, min(q.limit, 100_000)), offset = max(0, q.offset), needed = offset + limit
+        let parsed = ParsedSearchQuery.parse(q.text)
+        if parsed.kindConflict { return [] }
+        if let qk = q.kind, let pk = parsed.kind, qk != pk { return [] }
+        let effKind = q.kind ?? parsed.kind, effFav = q.favoritesOnly || parsed.favoritesOnly
+        let needles = parsed.terms.map(Self.foldBytes).filter { !$0.isEmpty }
+        let appNeedles = parsed.appTerms.map(Self.foldBytes).filter { !$0.isEmpty }
+        let fromT = q.fromDate?.timeIntervalSince1970, toT = q.toDate?.timeIntervalSince1970
+        func ok(_ e: Entry) -> Bool {
+            guard (effKind == nil || e.item.kind == effKind), (q.sourceBundleID == nil || e.item.sourceBundleID == q.sourceBundleID),
+                  (fromT == nil || e.copiedEpoch >= fromT!), (toT == nil || e.copiedEpoch <= toT!),
+                  (q.boardID == nil || e.item.boardIDs.contains(q.boardID!)), (!effFav || !e.item.boardIDs.isEmpty) else { return false }
+            for a in appNeedles where !PinyinCoder.containsBytes(e.foldedSource, a) && !PinyinCoder.matches(e.sourcePinyin, needle: a) { return false }
+            for n in needles where !PinyinCoder.containsBytes(e.foldedBytes, n) && !PinyinCoder.matches(e.pinyin, needle: n) { return false }
+            return true
+        }
+        func take(_ slots: [Int32]) -> [ClipItem] {
+            var out: [ClipItem] = []; out.reserveCapacity(min(limit, 256)); var skip = 0
+            for s in slots { guard let e = entries[Int(s)], ok(e) else { continue }; if skip < offset { skip += 1; continue }; out.append(e.item); if out.count >= limit { break } }; return out
+        }
+        if let bid = q.boardID { return take((boardMembers[bid] ?? []).compactMap { idToSlot[$0] }) }
+        if !needles.isEmpty {
+            var best: [Int32]?
+            for needle in needles {
+                let sc = Array(String(decoding: needle, as: UTF8.self).unicodeScalars)
+                if sc.count >= 2 {
+                    for i in 0..<(sc.count - 1) {
+                        guard let l = bigrams[(UInt64(sc[i].value) << 32) | UInt64(sc[i + 1].value)], !l.isEmpty else { return [] }
+                        if best == nil || l.count < best!.count { best = l }
+                    }
+                } else if let s = sc.first, s.value >= 128 {
+                    guard let l = unigrams[s.value], !l.isEmpty else { return [] }
+                    if best == nil || l.count < best!.count { best = l }
+                }
+            }
+            if let list = best, list.count <= max(512, liveCount / 4) {
+                if slotsInRecencyOrder { return take(list) }
+                var hits = list.filter { entries[Int($0)].map(ok) == true }; hits.sort { precedes($0, $1) }
+                return hits.count <= offset ? [] : hits[offset..<min(hits.count, needed)].compactMap { entries[Int($0)]?.item }
+            }
+        }
+        return take(recencyOrder)
+    }
+}
+
+private struct BackupManifest: Codable { var version: Int; var createdAt: Date; var files: [String: String] }
 
 public actor MicaRepository {
     public nonisolated let root: URL
-    private var db: Database
-    private let encoder = JSONEncoder()
-    private let decoder = JSONDecoder()
-    private let fm = FileManager.default
-    private var cachedAssetBytes: Int64?
-    private var libraryGeneration = 0
+    private var db: SQLiteDB, cachedAssetBytes: Int64?, libraryGeneration = 0, index: HotIndex?
+    private let encoder = JSONEncoder(), decoder = JSONDecoder(), fm = FileManager.default
+    private static let actSQL = "MAX(copied,COALESCE(last_used,copied))", unpinSQL = "NOT EXISTS(SELECT 1 FROM memberships WHERE clip=clips.id)"
 
     public init(root: URL) throws {
         self.root = root.standardizedFileURL.resolvingSymlinksInPath()
         try FileManager.default.createDirectory(at: self.root.appendingPathComponent("assets"), withIntermediateDirectories: true)
-        self.db = try Database(url: self.root.appendingPathComponent("mica.sqlite"))
-        try self.db.migrate()
-        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: self.root.path)
+        self.db = try SQLiteDB(url: self.root.appendingPathComponent("mica.sqlite"))
+        try self.db.migrate(); try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: self.root.path)
     }
 
     public nonisolated func resourceURL(for path: String) -> URL {
         guard Self.isSafePath(path) else { return root.appendingPathComponent(".invalid-resource") }
-        let candidate = root.appendingPathComponent(path).standardizedFileURL
-        // Resolve existing links, including any parent symlink, before allowing access.
-        let resolvedRoot = root.resolvingSymlinksInPath().path + "/"
-        guard candidate.resolvingSymlinksInPath().path.hasPrefix(resolvedRoot) else { return root.appendingPathComponent(".invalid-resource") }
-        return candidate
+        let c = root.appendingPathComponent(path).standardizedFileURL
+        return c.resolvingSymlinksInPath().path.hasPrefix(root.resolvingSymlinksInPath().path + "/") ? c : root.appendingPathComponent(".invalid-resource")
     }
-    private nonisolated static func isSafePath(_ path: String) -> Bool {
-        !path.isEmpty && !path.hasPrefix("/") && !path.contains("\\") && !path.contains("\0") && !path.split(separator: "/", omittingEmptySubsequences: false).contains(where: { $0 == ".." || $0 == "." || $0.isEmpty })
-    }
+    public nonisolated static func isSafePath(_ p: String) -> Bool { !p.isEmpty && !p.hasPrefix("/") && !p.contains("\\") && !p.contains("\0") && !p.split(separator: "/", omittingEmptySubsequences: false).contains(where: { $0 == ".." || $0 == "." || $0.isEmpty }) }
     public nonisolated func resolvedFileURL(_ ref: FileReference) -> URL? {
-        if let archived = ref.archivedPath {
-            let url = resourceURL(for: archived)
-            if FileManager.default.fileExists(atPath: url.path) { return url }
-        }
-        if let bookmark = ref.bookmark {
-            var stale = false
-            if let url = try? URL(resolvingBookmarkData: bookmark, options: [.withoutUI, .withoutMounting], relativeTo: nil, bookmarkDataIsStale: &stale), FileManager.default.fileExists(atPath: url.path) { return url }
-        }
-        let original = URL(fileURLWithPath: ref.originalPath)
-        return FileManager.default.fileExists(atPath: original.path) ? original : nil
-    }
-    private func payloadPath(_ id: UUID) -> String { "assets/\(id.uuidString)/records.json" }
-    private func encode(_ item: ClipItem) throws -> Data { try encoder.encode(item) }
-    private func decode(_ row: [String: SQLValue]) throws -> ClipItem {
-        guard let data = row["metadata"]?.data else { throw RepositoryError.invalidData("Missing item") }
-        var item = try decoder.decode(ClipItem.self, from: data)
-        // Usage is updated without rewriting large metadata blobs. The indexed
-        // column is authoritative even when an older metadata snapshot is saved.
-        item.lastUsedAt = row["last_used"]?.double.map { Date(timeIntervalSince1970: $0) }
-        return item
-    }
-    private func indexedText(_ item: ClipItem) -> String {
-        [item.title, item.text, item.ocrText, item.sourceName, item.sourceBundleID, item.files.map(\.name).joined(separator: " ")].joined(separator: "\n")
-    }
-    private func save(_ item: ClipItem) throws {
-        let search = indexedText(item)
-        try db.execute("UPDATE clips SET kind=?,source=?,copied=?,metadata=?,search_text=? WHERE id=?", [.text(item.kind.rawValue), .text(item.sourceBundleID), .real(item.copiedAt.timeIntervalSince1970), .blob(try encode(item)), .text(search), .text(item.id.uuidString)])
-        try db.execute("DELETE FROM clips_fts WHERE id=?", [.text(item.id.uuidString)])
-        try db.execute("INSERT INTO clips_fts(id,body) VALUES (?,?)", [.text(item.id.uuidString), .text(search)])
-    }
-    private nonisolated static func fingerprint(_ draft: ClipDraft) -> String {
-        var hash = SHA256()
-        func add(_ data: Data) {
-            var size = UInt64(data.count).bigEndian
-            withUnsafeBytes(of: &size) { hash.update(data: Data($0)) }
-            hash.update(data: data)
-        }
-        add(Data(draft.kind.rawValue.utf8))
-        let plainTypes = ["public.utf8-plain-text", "NSStringPboardType", "public.plain-text",
-                          "public.utf16-external-plain-text", "public.utf16-plain-text"]
-        let bookkeepingTypes: Set<String> = ["org.nspasteboard.source", "org.nspasteboard.AutoGeneratedType",
-                                              "org.nspasteboard.TransientType", "org.nspasteboard.ConcealedType",
-                                              "org.chromium.internal.source-rfh-token", "org.chromium.source-url"]
-        let plainAliases: Set<String> = ["public.text", "com.apple.traditional-mac-plain-text", "com.trolltech.anymime.text--plain"]
-        let qtEmptyFormats: Set<String> = ["com.trolltech.anymime.WeChat_RichEdit_Format", "com.trolltech.anymime.QQ_Unicode_RichEdit_Format"]
-        let richTypes: Set<String> = ["public.rtf", "public.rtfd", "com.apple.flat-rtfd", "public.html",
-                                     "NeXT Rich Text Format v1.0 pasteboard type", "Apple HTML pasteboard type"]
-        let aliases = ["NeXT Rich Text Format v1.0 pasteboard type": "public.rtf",
-                       "Apple HTML pasteboard type": "public.html", "NSURLPboardType": "public.url"]
-        // Clipboard providers may advertise the same representations in a new
-        // order, or provide a different plain-text encoding on a second copy.
-        // Record order remains meaningful (for example, a selection of files).
-        for record in draft.records {
-            add(Data("record".utf8))
-            var values = Set<ClipboardRepresentation>()
-            let hasContent = record.representations.contains { !bookkeepingTypes.contains($0.type) }
-            let knownUTF8 = plainTypes.filter { !$0.contains("utf16") }.compactMap { name in
-                record.representations.first { $0.type == name }.flatMap { String(data: $0.data, encoding: .utf8) }
-            }.first
-            let isPlainOnly = draft.kind == .text && knownUTF8 != nil && !record.representations.contains { richTypes.contains($0.type) }
-            for representation in record.representations {
-                if hasContent && bookkeepingTypes.contains(representation.type) { continue }
-                if isPlainOnly {
-                    // Qt advertises empty RichEdit capabilities and a changing
-                    // numeric routing ID alongside ordinary text. They carry no
-                    // payload to paste. Unknown or nonempty private data stays.
-                    if representation.data.isEmpty {
-                        let tagNames = UTType(representation.type)?.tags.first { $0.key.rawValue == "com.apple.nspboard-type" }?.value ?? []
-                        if qtEmptyFormats.contains(representation.type) || tagNames.contains(where: qtEmptyFormats.contains) { continue }
-                    }
-                    if representation.type == "com.trolltech.anymime.x-application-mimetype-xwechat",
-                       representation.data.count == 10, representation.data.allSatisfy({ (48...57).contains($0) }) { continue }
-                }
-                if plainAliases.contains(representation.type), let knownUTF8,
-                   representation.data == Data(knownUTF8.utf8) {
-                    values.insert(.init(type: "public.utf8-plain-text", data: Data(knownUTF8.utf8)))
-                } else if plainTypes.contains(representation.type) {
-                    var text: String?
-                    if representation.type.contains("utf16") {
-                        let hasBOM = representation.data.starts(with: [0xFF, 0xFE]) || representation.data.starts(with: [0xFE, 0xFF])
-                        if !hasBOM, let knownUTF8 {
-                            // Qt's native UTF-16 is often BOM-less little-endian;
-                            // Foundation's generic UTF-16 decoder assumes big-endian.
-                            // Match the explicit UTF-8 representation before falling
-                            // back, so different text never gets silently equated.
-                            text = [String.Encoding.utf16LittleEndian, .utf16BigEndian]
-                                .compactMap { String(data: representation.data, encoding: $0) }.first { $0 == knownUTF8 }
-                        }
-                        if text == nil { text = String(data: representation.data, encoding: .utf16) }
-                    } else { text = String(data: representation.data, encoding: .utf8) }
-                    if let text { values.insert(.init(type: "public.utf8-plain-text", data: Data(text.utf8))) }
-                    else { values.insert(representation) }
-                } else {
-                    // Keep unknown/private content formats and the actual RTF /
-                    // HTML bytes. Equal visible text can have different formatting.
-                    values.insert(.init(type: aliases[representation.type] ?? representation.type, data: representation.data))
-                }
-            }
-            for representation in values.sorted(by: {
-                $0.type == $1.type ? $0.data.lexicographicallyPrecedes($1.data) : $0.type < $1.type
-            }) {
-                add(Data(representation.type.utf8)); add(representation.data)
-            }
-        }
-        if draft.records.isEmpty {
-            add(Data(draft.text.utf8))
-            if let image = draft.imageData { add(image) }
-            for file in draft.files { add(Data(file.originalPath.utf8)) }
-        }
-        return "v3:" + hash.finalize().map { String(format: "%02x", $0) }.joined()
+        if let a = ref.archivedPath { let u = resourceURL(for: a); if FileManager.default.fileExists(atPath: u.path) { return u } }
+        if let b = ref.bookmark { var stale = false; if let u = try? URL(resolvingBookmarkData: b, options: [.withoutUI, .withoutMounting], relativeTo: nil, bookmarkDataIsStale: &stale), FileManager.default.fileExists(atPath: u.path) { return u } }
+        let o = URL(fileURLWithPath: ref.originalPath); return FileManager.default.fileExists(atPath: o.path) ? o : nil
     }
 
-    /// Upgrade pre-canonical fingerprints once, without reading payloads on the
-    /// main actor or on subsequent launches. Existing backups need no rewrite.
-    @discardableResult
-    public func consolidateDuplicates() async throws -> Int {
-        struct Candidate: Sendable {
-            var id: UUID
-            var oldFingerprint: String
-            var item: ClipItem
+    private func payloadPath(_ id: UUID) -> String { "assets/\(id.uuidString)/records.json" }
+    private func decodeItem(_ meta: Data, lastUsed: Double?) throws -> ClipItem { var i = try decoder.decode(ClipItem.self, from: meta); i.lastUsedAt = lastUsed.map { Date(timeIntervalSince1970: $0) }; return i }
+    private func fetchClips(_ clause: String, _ binds: [Bind] = []) throws -> [ClipItem] { try db.query("SELECT metadata,last_used FROM clips \(clause)", binds, read: { try self.decodeItem(SQLiteDB.blob($0, 0), lastUsed: SQLiteDB.optDouble($0, 1)) }) }
+    private func indexedText(_ i: ClipItem) -> String { [i.title, i.text, i.ocrText, i.sourceName, i.sourceBundleID, i.files.map(\.name).joined(separator: " ")].joined(separator: "\n") }
+    private func save(_ i: ClipItem) throws {
+        let s = indexedText(i)
+        try db.exec("UPDATE clips SET kind=?,source=?,copied=?,metadata=?,search_text=? WHERE id=?", [.text(i.kind.rawValue), .text(i.sourceBundleID), .real(i.copiedAt.timeIntervalSince1970), .blob(try encoder.encode(i)), .text(s), .text(i.id.uuidString)])
+        try db.exec("DELETE FROM clips_fts WHERE id=?", [.text(i.id.uuidString)]); try db.exec("INSERT INTO clips_fts(id,body) VALUES (?,?)", [.text(i.id.uuidString), .text(s)])
+    }
+    private func syncIndex(_ i: ClipItem) { index?.upsert(i, copiedEpoch: i.copiedAt.timeIntervalSince1970, searchText: indexedText(i)); index?.dataVersion = db.dataVersion() }
+    private func ensureIndex() throws {
+        let ver = db.dataVersion(); if let idx = index, idx.dataVersion == ver { return }
+        var idx = HotIndex(dataVersion: ver), boardMap: [String: [UUID]] = [:]
+        for (c, b) in try db.query("SELECT m.clip,m.board FROM memberships m JOIN boards b ON b.id=m.board ORDER BY b.position,b.name", read: { (SQLiteDB.text($0, 0), SQLiteDB.text($0, 1)) }) { if let bid = UUID(uuidString: b) { boardMap[c, default: []].append(bid) } }
+        for (b, c) in try db.query("SELECT m.board,m.clip FROM memberships m JOIN clips c ON c.id=m.clip ORDER BY m.board,m.position ASC,c.copied DESC", read: { (SQLiteDB.text($0, 0), SQLiteDB.text($0, 1)) }) { if let bid = UUID(uuidString: b), let cid = UUID(uuidString: c) { idx.boardMembers[bid, default: []].append(cid) } }
+        idx.bulkLoad(try db.query("SELECT copied,last_used,metadata,search_text FROM clips") { s in var item = try self.decodeItem(SQLiteDB.blob(s, 2), lastUsed: SQLiteDB.optDouble(s, 1)); item.boardIDs = boardMap[item.id.uuidString] ?? []; return (item, SQLiteDB.optDouble(s, 0) ?? 0, SQLiteDB.text(s, 3)) })
+        index = idx
+    }
+    private func dbItem(id: UUID) throws -> ClipItem? { guard let i = try fetchClips("WHERE id=?", [.text(id.uuidString)]).first else { return nil }; var a = [i]; try hydrateBoards(&a); return a[0] }
+    private func hydrateBoards(_ items: inout [ClipItem]) throws {
+        guard !items.isEmpty else { return }; var map: [String: [UUID]] = [:]
+        for start in stride(from: 0, to: items.count, by: 400) {
+            let batch = items[start..<min(start + 400, items.count)], marks = Array(repeating: "?", count: batch.count).joined(separator: ",")
+            for (c, b) in try db.query("SELECT m.clip,m.board FROM memberships m JOIN boards b ON b.id=m.board WHERE m.clip IN (\(marks)) ORDER BY b.position,b.name", batch.map { .text($0.id.uuidString) }, cached: false, read: { (SQLiteDB.text($0, 0), SQLiteDB.text($0, 1)) }) { if let bid = UUID(uuidString: b) { map[c, default: []].append(bid) } }
         }
-        let candidates = try db.rows("SELECT metadata,last_used FROM clips WHERE fingerprint NOT LIKE 'v3:%'").map(decode).map {
-            Candidate(id: $0.id, oldFingerprint: $0.fingerprint, item: $0)
-        }
-        guard !candidates.isEmpty else { return 0 }
-        let generation = libraryGeneration
-        let directory = root
-        let work = Task.detached(priority: .utility) { () throws -> [(Candidate, String)] in
-            let decoder = JSONDecoder()
-            var result: [(Candidate, String)] = []
-            for candidate in candidates {
-                try Task.checkCancellation()
-                let path = "assets/\(candidate.id.uuidString)/records.json"
-                let url = directory.appendingPathComponent(path)
-                // A missing payload must not turn a damaged entry into an empty
-                // duplicate. Leave it intact so the normal missing-file UI works.
-                guard url.resolvingSymlinksInPath().path.hasPrefix(directory.path + "/"),
-                      let payload = try? Data(contentsOf: url),
-                      let records = try? decoder.decode([ClipboardRecord].self, from: payload) else { continue }
-                let item = candidate.item
-                let image: Data?
-                if records.isEmpty, let path = item.previewPath, Self.isSafePath(path) {
-                    let imageURL = directory.appendingPathComponent(path)
-                    image = imageURL.resolvingSymlinksInPath().path.hasPrefix(directory.path + "/") ? try? Data(contentsOf: imageURL) : nil
-                } else { image = nil }
-                let draft = ClipDraft(kind: item.kind, title: item.title, text: item.text,
-                    records: records, files: item.files, imageData: image, colorHex: item.colorHex)
-                result.append((candidate, Self.fingerprint(draft)))
+        for i in items.indices { items[i].boardIDs = map[items[i].id.uuidString] ?? [] }
+    }
+    private func mutateItem(id: UUID, _ edit: (inout ClipItem) throws -> Void) throws { try Task.checkCancellation(); guard var cur = try item(id: id) else { throw RepositoryError.missingItem }; try edit(&cur); try db.transaction { try save(cur) }; syncIndex(cur) }
+
+    private static let plainTypes = ["public.utf8-plain-text", "NSStringPboardType", "public.plain-text", "public.utf16-external-plain-text", "public.utf16-plain-text"]
+    private static let bookkeeping: Set<String> = ["org.nspasteboard.source", "org.nspasteboard.AutoGeneratedType", "org.nspasteboard.TransientType", "org.nspasteboard.ConcealedType", "org.chromium.internal.source-rfh-token", "org.chromium.source-url"]
+    private static let plainAliases: Set<String> = ["public.text", "com.apple.traditional-mac-plain-text", "com.trolltech.anymime.text--plain"]
+    private static let qtEmpty: Set<String> = ["com.trolltech.anymime.WeChat_RichEdit_Format", "com.trolltech.anymime.QQ_Unicode_RichEdit_Format"]
+    private static let richTypes: Set<String> = ["public.rtf", "public.rtfd", "com.apple.flat-rtfd", "public.html", "NeXT Rich Text Format v1.0 pasteboard type", "Apple HTML pasteboard type"]
+    private static let aliases = ["NeXT Rich Text Format v1.0 pasteboard type": "public.rtf", "Apple HTML pasteboard type": "public.html", "NSURLPboardType": "public.url"]
+    private static let hexDigits = Array("0123456789abcdef".utf8), recordMarker = Data("record".utf8)
+    private nonisolated static func hex(_ d: SHA256.Digest) -> String { var o: [UInt8] = []; o.reserveCapacity(64); for b in d { o.append(hexDigits[Int(b >> 4)]); o.append(hexDigits[Int(b & 0xF)]) }; return String(decoding: o, as: UTF8.self) }
+
+    public nonisolated static func fingerprint(_ draft: ClipDraft) -> String {
+        var hash = SHA256()
+        func add(_ d: Data) { var n = UInt64(d.count).bigEndian; withUnsafeBytes(of: &n) { hash.update(bufferPointer: $0) }; hash.update(data: d) }
+        func addS(_ s: String) { add(Data(s.utf8)) }; addS(draft.kind.rawValue)
+        for rec in draft.records {
+            add(recordMarker); var vals = Set<ClipboardRepresentation>()
+            let hasContent = rec.representations.contains { !bookkeeping.contains($0.type) }
+            let knownUTF8 = plainTypes.prefix(3).compactMap { t in rec.representations.first { $0.type == t }.flatMap { String(data: $0.data, encoding: .utf8) } }.first
+            let plainOnly = draft.kind == .text && knownUTF8 != nil && !rec.representations.contains { richTypes.contains($0.type) }
+            for rep in rec.representations {
+                if hasContent && bookkeeping.contains(rep.type) { continue }
+                if plainOnly {
+                    if rep.data.isEmpty, qtEmpty.contains(rep.type) || (UTType(rep.type)?.tags.first { $0.key.rawValue == "com.apple.nspboard-type" }?.value ?? []).contains(where: qtEmpty.contains) { continue }
+                    if rep.type == "com.trolltech.anymime.x-application-mimetype-xwechat", rep.data.count == 10, rep.data.allSatisfy({ $0 >= 48 && $0 <= 57 }) { continue }
+                }
+                if plainAliases.contains(rep.type), let knownUTF8, rep.data == Data(knownUTF8.utf8) { vals.insert(.init(type: "public.utf8-plain-text", data: Data(knownUTF8.utf8))) }
+                else if plainTypes.contains(rep.type) {
+                    var txt: String?
+                    if rep.type.contains("utf16") {
+                        let bom = rep.data.starts(with: [0xFF, 0xFE]) || rep.data.starts(with: [0xFE, 0xFF])
+                        if !bom, let knownUTF8 { txt = [String.Encoding.utf16LittleEndian, .utf16BigEndian].compactMap { String(data: rep.data, encoding: $0) }.first { $0 == knownUTF8 } }
+                        txt = txt ?? String(data: rep.data, encoding: .utf16)
+                    } else { txt = String(data: rep.data, encoding: .utf8) }
+                    vals.insert(txt.map { .init(type: "public.utf8-plain-text", data: Data($0.utf8)) } ?? rep)
+                } else { vals.insert(.init(type: aliases[rep.type] ?? rep.type, data: rep.data)) }
             }
-            return result
+            for rep in vals.sorted(by: { $0.type == $1.type ? $0.data.lexicographicallyPrecedes($1.data) : $0.type < $1.type }) { addS(rep.type); add(rep.data) }
+        }
+        if draft.records.isEmpty { addS(draft.text); if let img = draft.imageData { add(img) }; for f in draft.files { addS(f.originalPath) } }
+        return "v3:" + hex(hash.finalize())
+    }
+
+    @discardableResult public func consolidateDuplicates() async throws -> Int {
+        let cands = try fetchClips("WHERE fingerprint NOT LIKE 'v3:%'"); guard !cands.isEmpty else { return 0 }
+        let gen = libraryGeneration, dir = root
+        let work = Task.detached(priority: .utility) { () throws -> [(ClipItem, String)] in
+            let dec = JSONDecoder()
+            return try cands.compactMap { c in
+                try Task.checkCancellation(); let u = dir.appendingPathComponent("assets/\(c.id.uuidString)/records.json")
+                guard u.resolvingSymlinksInPath().path.hasPrefix(dir.path + "/"), let d = try? Data(contentsOf: u), let recs = try? dec.decode([ClipboardRecord].self, from: d) else { return nil }
+                let img: Data? = recs.isEmpty ? c.previewPath.flatMap { p in Self.isSafePath(p) && dir.appendingPathComponent(p).resolvingSymlinksInPath().path.hasPrefix(dir.path + "/") ? try? Data(contentsOf: dir.appendingPathComponent(p)) : nil } : nil
+                return (c, Self.fingerprint(.init(kind: c.kind, title: c.title, text: c.text, records: recs, files: c.files, imageData: img, colorHex: c.colorHex)))
+            }
         }
         let hashes = try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
-        try Task.checkCancellation()
-        guard generation == libraryGeneration else { return 0 }
-        var removed = 0
-        for (candidate, canonical) in hashes {
-            try Task.checkCancellation()
-            guard var current = try item(id: candidate.id), current.fingerprint == candidate.oldFingerprint else { continue }
-            if let row = try db.rows("SELECT metadata,last_used FROM clips WHERE fingerprint=? AND id!=?", [.text(canonical), .text(current.id.uuidString)]).first {
-                let other = try decode(row)
-                try mergeDuplicate(current, into: other)
-                removed += 1
-            } else {
-                current.fingerprint = canonical
-                try db.transaction {
-                    try db.execute("UPDATE clips SET fingerprint=? WHERE id=?", [.text(canonical), .text(current.id.uuidString)])
-                    try save(current)
-                }
-            }
+        try Task.checkCancellation(); guard gen == libraryGeneration else { return 0 }; var removed = 0
+        for (c, fp) in hashes {
+            try Task.checkCancellation(); guard var cur = try dbItem(id: c.id), cur.fingerprint == c.fingerprint else { continue }
+            if let other = try fetchClips("WHERE fingerprint=? AND id!=?", [.text(fp), .text(cur.id.uuidString)]).first { try mergeDuplicate(cur, into: other); removed += 1 }
+            else { cur.fingerprint = fp; try db.transaction { try db.exec("UPDATE clips SET fingerprint=? WHERE id=?", [.text(fp), .text(cur.id.uuidString)]); try save(cur) } }
         }
-        return removed
+        index = nil; return removed
     }
-
-    private func mergeDuplicate(_ duplicate: ClipItem, into original: ClipItem) throws {
-        guard var keeper = try item(id: original.id), let duplicate = try item(id: duplicate.id) else { return }
-        let latest = duplicate.copiedAt > keeper.copiedAt ? duplicate : keeper
-        keeper.copiedAt = latest.copiedAt; keeper.sourceBundleID = latest.sourceBundleID; keeper.sourceName = latest.sourceName
-        keeper.createdAt = min(keeper.createdAt, duplicate.createdAt)
-        let used = [keeper.lastUsedAt, duplicate.lastUsedAt].compactMap { $0 }.max()
-        keeper.lastUsedAt = used
-        // A deliberately named or pinned version carries the user's curation.
-        func hasCustomTitle(_ item: ClipItem) -> Bool {
-            if item.kind == .file, item.files.count == 1, item.title == item.files.first?.name { return false }
-            return item.title != String(item.text.prefix(80))
-        }
-        let keeperHasCustomTitle = hasCustomTitle(keeper)
-        let duplicateHasCustomTitle = hasCustomTitle(duplicate)
-        if (!keeperHasCustomTitle && duplicateHasCustomTitle) || (keeper.boardIDs.isEmpty && !duplicate.boardIDs.isEmpty) {
-            keeper.title = duplicate.title
-        }
-        if keeper.ocrText.isEmpty && !duplicate.ocrText.isEmpty { keeper.ocrText = duplicate.ocrText; keeper.ocrState = duplicate.ocrState }
+    private static func hasCustomTitle(_ i: ClipItem) -> Bool {
+        let t = i.title.trimmingCharacters(in: .whitespacesAndNewlines); guard !t.isEmpty else { return false }
+        if i.kind == .file { return t != i.files.map(\.name).joined(separator: ", ") && t != (i.files.first?.name ?? "") }
+        if i.kind == .image { return true }; let s = i.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return t != String(i.text.prefix(80)) && t != String(s.prefix(100)) && t != s
+    }
+    private func mergeDuplicate(_ dup: ClipItem, into orig: ClipItem) throws {
+        guard var k = try dbItem(id: orig.id), let d = try dbItem(id: dup.id) else { return }
+        let latest = d.copiedAt > k.copiedAt ? d : k
+        k.copiedAt = latest.copiedAt; k.sourceBundleID = latest.sourceBundleID; k.sourceName = latest.sourceName; k.createdAt = min(k.createdAt, d.createdAt)
+        let used = [k.lastUsedAt, d.lastUsedAt].compactMap { $0 }.max(); k.lastUsedAt = used
+        if !Self.hasCustomTitle(k) && (Self.hasCustomTitle(d) || (k.boardIDs.isEmpty && !d.boardIDs.isEmpty)) { k.title = d.title }
+        if k.ocrText.isEmpty && !d.ocrText.isEmpty { k.ocrText = d.ocrText; k.ocrState = d.ocrState }
         var copied: [URL] = []
         do {
-            for ref in duplicate.files where ref.archivedPath != nil {
-                guard let index = keeper.files.firstIndex(where: { $0.originalPath == ref.originalPath }),
-                      keeper.files[index].archivedPath == nil, let archived = ref.archivedPath else { continue }
-                let source = resourceURL(for: archived)
-                let relative = "assets/\(keeper.id.uuidString)/files/\(UUID().uuidString)/\(source.lastPathComponent)"
-                let destination = resourceURL(for: relative)
-                try Self.assertNoLinks(source)
-                try fm.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
-                try fm.copyItem(at: source, to: destination); copied.append(destination)
-                keeper.files[index].archivedPath = relative
+            for ref in d.files where ref.archivedPath != nil {
+                guard let i = k.files.firstIndex(where: { $0.originalPath == ref.originalPath }), k.files[i].archivedPath == nil, let a = ref.archivedPath else { continue }
+                let src = resourceURL(for: a), rel = "assets/\(k.id.uuidString)/files/\(UUID().uuidString)/\(src.lastPathComponent)"; guard Self.isSafePath(rel) else { throw RepositoryError.unsafePath }
+                let dst = resourceURL(for: rel); try Self.assertNoLinks(src); try fm.createDirectory(at: dst.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try fm.copyItem(at: src, to: dst); copied.append(dst); k.files[i].archivedPath = rel
             }
             try db.transaction {
-                try save(keeper)
-                try db.execute("UPDATE clips SET last_used=? WHERE id=?", [used.map { .real($0.timeIntervalSince1970) } ?? .null, .text(keeper.id.uuidString)])
-                try db.execute("INSERT OR IGNORE INTO memberships(clip,board,position) SELECT ?,board,position FROM memberships WHERE clip=?", [.text(keeper.id.uuidString), .text(duplicate.id.uuidString)])
-                try db.execute("DELETE FROM clips_fts WHERE id=?", [.text(duplicate.id.uuidString)])
-                try db.execute("DELETE FROM clips WHERE id=?", [.text(duplicate.id.uuidString)])
+                try save(k); try db.exec("UPDATE clips SET last_used=? WHERE id=?", [used.map { .real($0.timeIntervalSince1970) } ?? .null, .text(k.id.uuidString)])
+                try db.exec("INSERT OR IGNORE INTO memberships(clip,board,position) SELECT ?,board,position FROM memberships WHERE clip=?", [.text(k.id.uuidString), .text(d.id.uuidString)])
+                try db.exec("DELETE FROM clips_fts WHERE id=?", [.text(d.id.uuidString)]); try db.exec("DELETE FROM clips WHERE id=?", [.text(d.id.uuidString)])
             }
-        } catch { for url in copied { try? fm.removeItem(at: url) }; throw error }
-        try? fm.removeItem(at: resourceURL(for: "assets/\(duplicate.id.uuidString)"))
-        cachedAssetBytes = nil
+        } catch { copied.forEach { try? fm.removeItem(at: $0) }; throw error }
+        try? fm.removeItem(at: resourceURL(for: "assets/\(d.id.uuidString)")); cachedAssetBytes = nil; index = nil
     }
 
     public func upsert(_ draft: ClipDraft) throws -> ClipItem {
-        try Task.checkCancellation()
-        let fingerprint = Self.fingerprint(draft)
-        if let existing = try db.rows("SELECT metadata,last_used FROM clips WHERE fingerprint=?", [.text(fingerprint)]).first {
-            var item = try decode(existing)
-            item.copiedAt = draft.copiedAt; item.sourceBundleID = draft.sourceBundleID; item.sourceName = draft.sourceName
-            try db.transaction { try save(item) }
-            return try self.item(id: item.id) ?? item
+        try Task.checkCancellation(); let fp = Self.fingerprint(draft)
+        if var ex = try fetchClips("WHERE fingerprint=?", [.text(fp)]).first {
+            ex.copiedAt = draft.copiedAt; ex.sourceBundleID = draft.sourceBundleID; ex.sourceName = draft.sourceName
+            try db.transaction { try save(ex) }; let h = try dbItem(id: ex.id) ?? ex; syncIndex(h); return h
         }
-        let id = UUID()
-        let directory = resourceURL(for: "assets/\(id.uuidString)")
-        try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+        let id = UUID(), dir = resourceURL(for: "assets/\(id.uuidString)"); try fm.createDirectory(at: dir, withIntermediateDirectories: true)
         do {
-            let payload = try encoder.encode(draft.records)
-            try payload.write(to: resourceURL(for: payloadPath(id)), options: .atomic)
-            var previewPath: String?
-            if let imageData = draft.imageData {
-                previewPath = "assets/\(id.uuidString)/image"
-                try imageData.write(to: resourceURL(for: previewPath!), options: .atomic)
-            }
-            let item = ClipItem(id: id, kind: draft.kind, title: draft.title, text: draft.text, sourceBundleID: draft.sourceBundleID, sourceName: draft.sourceName, createdAt: draft.copiedAt, copiedAt: draft.copiedAt, fingerprint: fingerprint, previewPath: previewPath, colorHex: draft.colorHex, byteCount: Int64(payload.count + (draft.imageData?.count ?? 0)), ocrState: draft.kind == .image ? .pending : .none, files: draft.files)
-            let search = indexedText(item)
-            try Task.checkCancellation()
+            let payload = try encoder.encode(draft.records); try payload.write(to: resourceURL(for: payloadPath(id)), options: .atomic)
+            let pPath: String? = try draft.imageData.map { let p = "assets/\(id.uuidString)/image"; try $0.write(to: resourceURL(for: p), options: .atomic); return p }
+            let bytes = Int64(payload.count + (draft.imageData?.count ?? 0))
+            let item = ClipItem(id: id, kind: draft.kind, title: draft.title, text: draft.text, sourceBundleID: draft.sourceBundleID, sourceName: draft.sourceName, createdAt: draft.copiedAt, copiedAt: draft.copiedAt, fingerprint: fp, previewPath: pPath, colorHex: draft.colorHex, byteCount: bytes, ocrState: draft.kind == .image ? .pending : .none, files: draft.files)
+            let search = indexedText(item); try Task.checkCancellation()
             try db.transaction {
-                try db.execute("INSERT INTO clips(id,fingerprint,kind,source,copied,metadata,search_text) VALUES (?,?,?,?,?,?,?)", [.text(id.uuidString), .text(fingerprint), .text(item.kind.rawValue), .text(item.sourceBundleID), .real(item.copiedAt.timeIntervalSince1970), .blob(try encode(item)), .text(search)])
-                try db.execute("INSERT INTO clips_fts(id,body) VALUES (?,?)", [.text(id.uuidString), .text(search)])
+                try db.exec("INSERT INTO clips(id,fingerprint,kind,source,copied,metadata,search_text) VALUES (?,?,?,?,?,?,?)", [.text(id.uuidString), .text(fp), .text(item.kind.rawValue), .text(item.sourceBundleID), .real(item.copiedAt.timeIntervalSince1970), .blob(try encoder.encode(item)), .text(search)])
+                try db.exec("INSERT INTO clips_fts(id,body) VALUES (?,?)", [.text(id.uuidString), .text(search)])
             }
-            if let bytes = cachedAssetBytes { cachedAssetBytes = bytes + Int64(payload.count + (draft.imageData?.count ?? 0)) }
-            return item
-        } catch { try? fm.removeItem(at: directory); throw error }
+            if let c = cachedAssetBytes { cachedAssetBytes = c + bytes }; syncIndex(item); return item
+        } catch { try? fm.removeItem(at: dir); throw error }
     }
 
-    public func search(_ query: SearchQuery) throws -> [ClipItem] {
-        try Task.checkCancellation()
-        var clauses: [String] = []; var bindings: [SQLValue] = []
-        let text = query.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !text.isEmpty {
-            // A single quoted FTS phrase makes all user punctuation literal. Two-character
-            // queries use escaped LIKE, since trigram indexes cannot answer them.
-            if text.unicodeScalars.count >= 3 {
-                clauses.append("c.id IN (SELECT id FROM clips_fts WHERE clips_fts MATCH ?)")
-                bindings.append(.text("\"" + text.replacingOccurrences(of: "\"", with: "\"\"") + "\""))
-            } else {
-                clauses.append("c.search_text LIKE ? ESCAPE '\\'")
-                let escaped = text.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "%", with: "\\%").replacingOccurrences(of: "_", with: "\\_")
-                bindings.append(.text("%" + escaped + "%"))
-            }
-        }
-        if let kind = query.kind { clauses.append("c.kind=?"); bindings.append(.text(kind.rawValue)) }
-        if let source = query.sourceBundleID { clauses.append("c.source=?"); bindings.append(.text(source)) }
-        if let date = query.fromDate { clauses.append("c.copied>=?"); bindings.append(.real(date.timeIntervalSince1970)) }
-        if let date = query.toDate { clauses.append("c.copied<=?"); bindings.append(.real(date.timeIntervalSince1970)) }
-        if let boardID = query.boardID { clauses.append("EXISTS(SELECT 1 FROM memberships m WHERE m.clip=c.id AND m.board=?)"); bindings.append(.text(boardID.uuidString)) }
-        if query.favoritesOnly { clauses.append("EXISTS(SELECT 1 FROM memberships m WHERE m.clip=c.id)") }
-        let whereSQL = clauses.isEmpty ? "" : " WHERE " + clauses.joined(separator: " AND ")
-        let order: String
-        if let boardID = query.boardID { order = "(SELECT position FROM memberships WHERE clip=c.id AND board=?) ASC,c.copied DESC"; bindings.append(.text(boardID.uuidString)) }
-        else { order = "MAX(c.copied,COALESCE(c.last_used,c.copied)) DESC,c.id" }
-        bindings.append(.integer(Int64(max(1, min(query.limit, 100_000)))))
-        bindings.append(.integer(Int64(max(0, query.offset))))
-        var items = try db.rows("SELECT c.metadata,c.last_used FROM clips c" + whereSQL + " ORDER BY " + order + " LIMIT ? OFFSET ?", bindings).map(decode)
-        try hydrateBoards(&items)
-        return items
-    }
-    /// Fetch the oldest unfinished images independently of visible search filters.
-    /// After completing or failing a batch, request the next batch without an
-    /// offset: completed entries leave this result set as their OCR state changes.
+    public func search(_ q: SearchQuery) throws -> [ClipItem] { try Task.checkCancellation(); try ensureIndex(); return index?.search(q) ?? [] }
+    public func snapshot(_ q: SearchQuery) throws -> LibrarySnapshot { try Task.checkCancellation(); return LibrarySnapshot(items: try search(q), boards: try boards(), sources: try sources(), stats: try stats()) }
     public func pendingOCRItems(limit: Int = 32) throws -> [ClipItem] {
-        try Task.checkCancellation()
-        guard limit > 0 else { return [] }
-        var items = try db.rows("SELECT metadata,last_used FROM clips WHERE kind='image' AND json_extract(CAST(metadata AS TEXT), '$.ocrState')='pending' ORDER BY json_extract(CAST(metadata AS TEXT), '$.createdAt'),id LIMIT ?", [.integer(Int64(min(limit, 1_000)))]).map(decode)
-        try hydrateBoards(&items)
-        return items
+        try Task.checkCancellation(); guard limit > 0 else { return [] }
+        var a = try fetchClips("WHERE kind='image' AND json_extract(CAST(metadata AS TEXT), '$.ocrState')='pending' ORDER BY json_extract(CAST(metadata AS TEXT), '$.createdAt'),id LIMIT ?", [.int(Int64(min(limit, 1_000)))])
+        try hydrateBoards(&a); return a
     }
-    private func hydrateBoards(_ items: inout [ClipItem]) throws {
-        guard !items.isEmpty else { return }
-        var memberships: [String: [UUID]] = [:]
-        // Chunked bound queries avoid SQLite's variable limit without N+1 reads.
-        for start in stride(from: 0, to: items.count, by: 400) {
-            let batch = items[start..<min(start + 400, items.count)]
-            let marks = Array(repeating: "?", count: batch.count).joined(separator: ",")
-            for row in try db.rows("SELECT m.clip,m.board FROM memberships m JOIN boards b ON b.id=m.board WHERE m.clip IN (\(marks)) ORDER BY b.position,b.name", batch.map { .text($0.id.uuidString) }) {
-                if let id = UUID(uuidString: row["board"]?.string ?? "") { memberships[row["clip"]?.string ?? "", default: []].append(id) }
-            }
-        }
-        for index in items.indices { items[index].boardIDs = memberships[items[index].id.uuidString] ?? [] }
-    }
-    public func item(id: UUID) throws -> ClipItem? {
-        try Task.checkCancellation()
-        guard let row = try db.rows("SELECT metadata,last_used FROM clips WHERE id=?", [.text(id.uuidString)]).first else { return nil }
-        var items = [try decode(row)]; try hydrateBoards(&items); return items[0]
-    }
-    public func records(for id: UUID) throws -> [ClipboardRecord] {
-        try Task.checkCancellation()
-        guard try item(id: id) != nil else { throw RepositoryError.missingItem }
-        return try decoder.decode([ClipboardRecord].self, from: Data(contentsOf: resourceURL(for: payloadPath(id))))
-    }
-    /// Promote a successfully copied or pasted clip in history without changing
-    /// its content, copy date, source, or manually arranged pinboard positions.
-    /// Call only after a `.copiedOnly` or `.sent` paste outcome, never on failure.
+    public func item(id: UUID) throws -> ClipItem? { try Task.checkCancellation(); if let idx = index, idx.dataVersion == db.dataVersion(), let s = idx.idToSlot[id], let e = idx.entries[Int(s)] { return e.item }; return try dbItem(id: id) }
+    public func records(for id: UUID) throws -> [ClipboardRecord] { try Task.checkCancellation(); guard try item(id: id) != nil else { throw RepositoryError.missingItem }; return try decoder.decode([ClipboardRecord].self, from: Data(contentsOf: resourceURL(for: payloadPath(id)))) }
     public func recordUse(id: UUID, at date: Date = Date()) throws {
-        try Task.checkCancellation()
-        try db.execute("UPDATE clips SET last_used=MAX(COALESCE(last_used,?),?) WHERE id=?", [
-            .real(date.timeIntervalSince1970), .real(date.timeIntervalSince1970), .text(id.uuidString)
-        ])
-        guard try db.rows("SELECT changes() AS count").first?["count"]?.int == 1 else { throw RepositoryError.missingItem }
+        try Task.checkCancellation(); let ts = date.timeIntervalSince1970
+        try db.exec("UPDATE clips SET last_used=MAX(COALESCE(last_used,?),?) WHERE id=?", [.real(ts), .real(ts), .text(id.uuidString)])
+        guard db.changes() == 1 else { throw RepositoryError.missingItem }; index?.recordUse(id, at: date); index?.dataVersion = db.dataVersion()
     }
-    public func updateTitle(id: UUID, title: String) throws {
-        try Task.checkCancellation()
-        guard var item = try item(id: id) else { throw RepositoryError.missingItem }
-        item.title = title; try db.transaction { try save(item) }
-    }
-    public func updateOCR(id: UUID, text: String, state: OCRState) throws {
-        try Task.checkCancellation()
-        guard var item = try item(id: id) else { throw RepositoryError.missingItem }
-        item.ocrText = text; item.ocrState = state; try db.transaction { try save(item) }
-    }
+    public func updateTitle(id: UUID, title: String) throws { try mutateItem(id: id) { $0.title = title } }
+    public func updateOCR(id: UUID, text: String, state: OCRState) throws { try mutateItem(id: id) { $0.ocrText = text; $0.ocrState = state } }
 
     public func createBoard(name: String, color: String) throws -> Pinboard {
-        try Task.checkCancellation()
-        let position = Int(try db.rows("SELECT COALESCE(MAX(position),-1)+1 AS position FROM boards").first?["position"]?.int ?? 0)
-        let board = Pinboard(name: name, color: color, position: position)
-        try db.execute("INSERT INTO boards(id,name,color,position) VALUES (?,?,?,?)", [.text(board.id.uuidString), .text(name), .text(color), .integer(Int64(position))]); return board
+        try Task.checkCancellation(); let pos = Int(try db.scalarInt("SELECT COALESCE(MAX(position),-1)+1 FROM boards")), b = Pinboard(name: name, color: color, position: pos)
+        try db.exec("INSERT INTO boards(id,name,color,position) VALUES (?,?,?,?)", [.text(b.id.uuidString), .text(name), .text(color), .int(Int64(pos))]); index = nil; return b
     }
     public func boards() throws -> [Pinboard] {
         try Task.checkCancellation()
-        return try db.rows("SELECT b.*,COUNT(m.clip) AS count FROM boards b LEFT JOIN memberships m ON m.board=b.id GROUP BY b.id ORDER BY b.position,b.name").compactMap { row in
-            guard let id = UUID(uuidString: row["id"]?.string ?? "") else { return nil }
-            return Pinboard(id: id, name: row["name"]?.string ?? "", color: row["color"]?.string ?? "", position: Int(row["position"]?.int ?? 0), count: Int(row["count"]?.int ?? 0))
-        }
+        return try db.query("SELECT b.id,b.name,b.color,b.position,COUNT(m.clip) FROM boards b LEFT JOIN memberships m ON m.board=b.id GROUP BY b.id ORDER BY b.position,b.name") { s in
+            UUID(uuidString: SQLiteDB.text(s, 0)).map { Pinboard(id: $0, name: SQLiteDB.text(s, 1), color: SQLiteDB.text(s, 2), position: Int(SQLiteDB.int(s, 3)), count: Int(SQLiteDB.int(s, 4))) }
+        }.compactMap { $0 }
     }
-    public func updateBoard(_ board: Pinboard) throws {
-        try Task.checkCancellation()
-        try db.execute("UPDATE boards SET name=?,color=?,position=? WHERE id=?", [.text(board.name), .text(board.color), .integer(Int64(board.position)), .text(board.id.uuidString)])
-    }
-    public func deleteBoard(id: UUID) throws {
-        try Task.checkCancellation(); try db.execute("DELETE FROM boards WHERE id=?", [.text(id.uuidString)]) }
-    public func setBoards(itemIDs: [UUID], boardIDs: [UUID]) throws {
-        try Task.checkCancellation()
-        try db.transaction {
-            for id in itemIDs { try db.execute("DELETE FROM memberships WHERE clip=?", [.text(id.uuidString)]) }
-            for boardID in Set(boardIDs) { try addMemberships(itemIDs, boardID: boardID) }
-        }
-    }
+    public func updateBoard(_ b: Pinboard) throws { try Task.checkCancellation(); try db.exec("UPDATE boards SET name=?,color=?,position=? WHERE id=?", [.text(b.name), .text(b.color), .int(Int64(b.position)), .text(b.id.uuidString)]); index = nil }
+    public func deleteBoard(id: UUID) throws { try Task.checkCancellation(); try db.exec("DELETE FROM boards WHERE id=?", [.text(id.uuidString)]); index = nil }
     private func addMemberships(_ ids: [UUID], boardID: UUID) throws {
-        var position = try db.rows("SELECT COALESCE(MAX(position),-1)+1 AS position FROM memberships WHERE board=?", [.text(boardID.uuidString)]).first?["position"]?.int ?? 0
-        for id in ids {
-            try db.execute("INSERT OR IGNORE INTO memberships(clip,board,position) VALUES (?,?,?)", [.text(id.uuidString), .text(boardID.uuidString), .integer(position)]); position += 1
-        }
+        var pos = try db.scalarInt("SELECT COALESCE(MAX(position),-1)+1 FROM memberships WHERE board=?", [.text(boardID.uuidString)])
+        for id in ids { try db.exec("INSERT OR IGNORE INTO memberships(clip,board,position) VALUES (?,?,?)", [.text(id.uuidString), .text(boardID.uuidString), .int(pos)]); pos += 1 }
     }
-    public func addToBoard(itemIDs: [UUID], boardID: UUID) throws {
-        try Task.checkCancellation(); try db.transaction { try addMemberships(itemIDs, boardID: boardID) } }
-    public func removeFromBoard(itemIDs: [UUID], boardID: UUID) throws {
-        try Task.checkCancellation()
-        try db.transaction { for id in itemIDs { try db.execute("DELETE FROM memberships WHERE clip=? AND board=?", [.text(id.uuidString), .text(boardID.uuidString)]) } }
-    }
+    public func setBoards(itemIDs: [UUID], boardIDs: [UUID]) throws { try Task.checkCancellation(); try db.transaction { for id in itemIDs { try db.exec("DELETE FROM memberships WHERE clip=?", [.text(id.uuidString)]) }; for b in Set(boardIDs) { try addMemberships(itemIDs, boardID: b) } }; index = nil }
+    public func addToBoard(itemIDs: [UUID], boardID: UUID) throws { try Task.checkCancellation(); try db.transaction { try addMemberships(itemIDs, boardID: boardID) }; index = nil }
+    public func removeFromBoard(itemIDs: [UUID], boardID: UUID) throws { try Task.checkCancellation(); try db.transaction { for id in itemIDs { try db.exec("DELETE FROM memberships WHERE clip=? AND board=?", [.text(id.uuidString), .text(boardID.uuidString)]) } }; index = nil }
     public func reorderItems(boardID: UUID, itemIDs: [UUID]) throws {
-        try Task.checkCancellation()
-        try db.transaction {
-            var unique = Set<UUID>()
-            let supplied = itemIDs.filter { unique.insert($0).inserted }
-            let remaining = try db.rows("SELECT clip FROM memberships WHERE board=? ORDER BY position", [.text(boardID.uuidString)]).compactMap { UUID(uuidString: $0["clip"]?.string ?? "") }.filter { !unique.contains($0) }
-            for (position, id) in (supplied + remaining).enumerated() { try db.execute("UPDATE memberships SET position=? WHERE board=? AND clip=?", [.integer(Int64(position)), .text(boardID.uuidString), .text(id.uuidString)]) }
-        }
+        try Task.checkCancellation(); try db.transaction {
+            var seen = Set<UUID>(); let sup = itemIDs.filter { seen.insert($0).inserted }
+            let rest = try db.query("SELECT clip FROM memberships WHERE board=? ORDER BY position", [.text(boardID.uuidString)], read: { UUID(uuidString: SQLiteDB.text($0, 0)) }).compactMap { $0 }.filter { !seen.contains($0) }
+            for (p, id) in (sup + rest).enumerated() { try db.exec("UPDATE memberships SET position=? WHERE board=? AND clip=?", [.int(Int64(p)), .text(boardID.uuidString), .text(id.uuidString)]) }
+        }; index = nil
     }
+
     public func delete(ids: [UUID]) throws {
-        try Task.checkCancellation()
-        try db.transaction { for id in ids {
-            try db.execute("DELETE FROM clips_fts WHERE id=?", [.text(id.uuidString)])
-            try db.execute("DELETE FROM clips WHERE id=?", [.text(id.uuidString)])
-        } }
+        try Task.checkCancellation(); guard !ids.isEmpty else { return }
+        try db.transaction { for id in ids { try db.exec("DELETE FROM clips_fts WHERE id=?", [.text(id.uuidString)]); try db.exec("DELETE FROM clips WHERE id=?", [.text(id.uuidString)]) } }
         for id in ids {
-            let directory = resourceURL(for: "assets/\(id.uuidString)")
-            guard fm.fileExists(atPath: directory.path) else { continue }
-            var removedBytes: Int64 = 0
-            if cachedAssetBytes != nil {
-                do { removedBytes = try Self.directoryBytes(directory) }
-                catch { cachedAssetBytes = nil }
-            }
-            do {
-                try fm.removeItem(at: directory)
-                if let bytes = cachedAssetBytes { cachedAssetBytes = max(0, bytes - removedBytes) }
-            } catch { cachedAssetBytes = nil }
+            index?.remove(id); let dir = resourceURL(for: "assets/\(id.uuidString)"); guard fm.fileExists(atPath: dir.path) else { continue }
+            var rem: Int64 = 0; if cachedAssetBytes != nil { do { rem = try Self.directoryBytes(dir).0 } catch { cachedAssetBytes = nil } }
+            do { try fm.removeItem(at: dir); if let b = cachedAssetBytes { cachedAssetBytes = max(0, b - rem) } } catch { cachedAssetBytes = nil }
         }
+        index?.dataVersion = db.dataVersion()
     }
-    @discardableResult
-    public func prune(retentionDays: Int, now: Date = Date()) throws -> Int {
-        try Task.checkCancellation()
-        guard retentionDays > 0 else { return 0 }
-        let cutoff = now.addingTimeInterval(-Double(retentionDays) * 86400)
-        let ids = try db.rows("SELECT id FROM clips WHERE MAX(copied,COALESCE(last_used,copied))<? AND NOT EXISTS(SELECT 1 FROM memberships WHERE clip=clips.id)", [.real(cutoff.timeIntervalSince1970)]).compactMap { UUID(uuidString: $0["id"]?.string ?? "") }
-        try delete(ids: ids)
-        return ids.count
+    private func unpinnedIDs(olderThan cutoff: Date?) throws -> [UUID] {
+        try db.query("SELECT id FROM clips WHERE " + (cutoff == nil ? Self.unpinSQL : "\(Self.actSQL)<? AND \(Self.unpinSQL)"), cutoff.map { [.real($0.timeIntervalSince1970)] } ?? [], read: { UUID(uuidString: SQLiteDB.text($0, 0)) }).compactMap { $0 }
     }
-    public func clearHistory(includePinned: Bool = false) throws {
-        try Task.checkCancellation()
-        let filter = includePinned ? "" : " WHERE NOT EXISTS(SELECT 1 FROM memberships WHERE clip=clips.id)"
-        let ids = try db.rows("SELECT id FROM clips" + filter).compactMap { UUID(uuidString: $0["id"]?.string ?? "") }
-        try delete(ids: ids)
-    }
-    public func sources() throws -> [SourceApplication] {
-        try Task.checkCancellation()
-        return try db.rows("SELECT metadata,last_used FROM clips GROUP BY source ORDER BY source").map { row in
-            let item = try decode(row); return SourceApplication(bundleID: item.sourceBundleID, name: item.sourceName)
-        }
-    }
+    @discardableResult public func prune(retentionDays: Int, now: Date = Date()) throws -> Int { try prune(retentionInterval: Double(retentionDays) * 86400, now: now) }
+    @discardableResult public func prune(retentionInterval: TimeInterval, now: Date = Date()) throws -> Int { try Task.checkCancellation(); return retentionInterval > 0 ? try prune(olderThan: now.addingTimeInterval(-retentionInterval)) : 0 }
+    @discardableResult public func prune(olderThan cutoff: Date) throws -> Int { try Task.checkCancellation(); let ids = try unpinnedIDs(olderThan: cutoff); try delete(ids: ids); return ids.count }
+    public func countUnpinned(olderThan cutoff: Date) throws -> Int { try Task.checkCancellation(); return Int(try db.scalarInt("SELECT COUNT(*) FROM clips WHERE \(Self.actSQL)<? AND \(Self.unpinSQL)", [.real(cutoff.timeIntervalSince1970)])) }
+    public func nextExpirationDate(retentionInterval: TimeInterval) throws -> Date? { try Task.checkCancellation(); guard retentionInterval > 0, let t = try db.query("SELECT MIN(\(Self.actSQL)) FROM clips WHERE \(Self.unpinSQL)", read: { SQLiteDB.optDouble($0, 0) }).first ?? nil else { return nil }; return Date(timeIntervalSince1970: t + retentionInterval) }
+    public func clearHistory(includePinned: Bool = false) throws { try Task.checkCancellation(); try delete(ids: includePinned ? try db.query("SELECT id FROM clips", read: { UUID(uuidString: SQLiteDB.text($0, 0)) }).compactMap { $0 } : try unpinnedIDs(olderThan: nil)) }
+    public func sources() throws -> [SourceApplication] { try Task.checkCancellation(); return try db.query("SELECT source, json_extract(CAST(metadata AS TEXT), '$.sourceName') FROM clips GROUP BY source ORDER BY source") { SourceApplication(bundleID: SQLiteDB.text($0, 0), name: SQLiteDB.text($0, 1)) } }
     public func stats() throws -> StorageStats {
-        try Task.checkCancellation()
-        let count = Int(try db.rows("SELECT COUNT(*) AS count FROM clips").first?["count"]?.int ?? 0)
-        if cachedAssetBytes == nil { cachedAssetBytes = try Self.directoryBytes(root.appendingPathComponent("assets")) }
-        var bytes = cachedAssetBytes ?? 0
-        let thumbnails = root.appendingPathComponent("thumbnails")
-        if fm.fileExists(atPath: thumbnails.path) { bytes += try Self.directoryBytes(thumbnails) }
-        // Only four metadata files are inspected on ordinary refreshes. Asset
-        // totals are updated incrementally; a new library or restore scans once.
-        for name in ["mica.sqlite", "mica.sqlite-wal", "mica.sqlite-shm", "settings.json"] {
-            let url = root.appendingPathComponent(name)
-            if let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize { bytes += Int64(size) }
-        }
+        try Task.checkCancellation(); let count = Int(try db.scalarInt("SELECT COUNT(*) FROM clips"))
+        if cachedAssetBytes == nil { cachedAssetBytes = try Self.directoryBytes(root.appendingPathComponent("assets")).0 }
+        var bytes = cachedAssetBytes ?? 0; let thumbs = root.appendingPathComponent("thumbnails"); if fm.fileExists(atPath: thumbs.path) { bytes += try Self.directoryBytes(thumbs).0 }
+        for n in ["mica.sqlite", "mica.sqlite-wal", "mica.sqlite-shm", "settings.json"] { bytes += Self.fileBytes(root.appendingPathComponent(n)) }
         return StorageStats(itemCount: count, byteCount: bytes)
     }
-    /// Detailed, on-demand accounting. The resource scan runs outside this
-    /// actor so a large archive does not block search or incoming clipboard data.
-    public func storageUsage(retentionDays: Int, now: Date = Date()) async throws -> StorageUsage {
-        struct Entry: Sendable { var id: String; var pinned: Bool; var expired: Bool }
-        let cutoff = now.addingTimeInterval(-Double(max(0, retentionDays)) * 86400).timeIntervalSince1970
-        let entries = try db.rows("SELECT id,MAX(copied,COALESCE(last_used,copied)) AS activity,EXISTS(SELECT 1 FROM memberships WHERE clip=clips.id) AS pinned FROM clips").map {
-            Entry(id: $0["id"]?.string ?? "", pinned: ($0["pinned"]?.int ?? 0) != 0,
-                  expired: retentionDays > 0 && ($0["activity"]?.double ?? now.timeIntervalSince1970) < cutoff)
-        }
-        let directory = root
-        let generation = libraryGeneration
+    public func storageUsage(retentionDays: Int, now: Date = Date()) async throws -> StorageUsage { try await storageUsage(retentionInterval: Double(retentionDays) * 86400, now: now) }
+    public func storageUsage(retentionInterval: TimeInterval, now: Date = Date()) async throws -> StorageUsage {
+        struct Row: Sendable { var id: String; var pinned, expired: Bool }
+        let cutoff = now.addingTimeInterval(-max(0, retentionInterval)).timeIntervalSince1970
+        let rows = try db.query("SELECT id,\(Self.actSQL),EXISTS(SELECT 1 FROM memberships WHERE clip=clips.id) FROM clips") { Row(id: SQLiteDB.text($0, 0), pinned: SQLiteDB.int($0, 2) != 0, expired: retentionInterval > 0 && (SQLiteDB.optDouble($0, 1) ?? now.timeIntervalSince1970) < cutoff) }
+        let dir = root, gen = libraryGeneration
         let work = Task.detached(priority: .utility) { () throws -> StorageUsage in
-            let fm = FileManager.default
-            var usage = StorageUsage(itemCount: entries.count)
-            let bytes: (String) throws -> Int64 = { path in
-                let url = directory.appendingPathComponent(path)
-                guard url.resolvingSymlinksInPath().path.hasPrefix(directory.path + "/"),
-                      fm.fileExists(atPath: url.path) else { return 0 }
-                return try Self.directoryBytes(url)
-            }
-            usage.contentBytes = try bytes("assets")
-            // Thumbnails currently live only in NSCache. Count this directory if
-            // an older/future build has generated a disk cache, never as content.
-            usage.thumbnailBytes = try bytes("thumbnails")
-            for entry in entries {
-                try Task.checkCancellation()
-                if entry.pinned { usage.pinnedCount += 1; continue }
-                usage.unpinnedCount += 1
-                let size = try bytes("assets/\(entry.id)")
-                usage.unpinnedBytes += size
-                if entry.expired { usage.expiredCount += 1; usage.expiredBytes += size }
-            }
-            return usage
+            var u = StorageUsage(itemCount: rows.count); let (content, buckets) = try Self.directoryBytes(dir.appendingPathComponent("assets"), bucketed: true); u.contentBytes = content
+            let thumbs = dir.appendingPathComponent("thumbnails"); if FileManager.default.fileExists(atPath: thumbs.path) { u.thumbnailBytes = try Self.directoryBytes(thumbs).0 }
+            for r in rows { try Task.checkCancellation(); if r.pinned { u.pinnedCount += 1; continue }; u.unpinnedCount += 1; let sz = buckets[r.id] ?? 0; u.unpinnedBytes += sz; if r.expired { u.expiredCount += 1; u.expiredBytes += sz } }; return u
         }
-        var usage = try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
-        try Task.checkCancellation()
-        guard generation == libraryGeneration else {
-            throw RepositoryError.invalidData("The library changed while storage was being measured")
+        var u = try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
+        try Task.checkCancellation(); guard gen == libraryGeneration else { throw RepositoryError.invalidData("The library changed while storage was being measured") }
+        for n in ["mica.sqlite", "mica.sqlite-wal", "mica.sqlite-shm"] { u.databaseBytes += Self.fileBytes(root.appendingPathComponent(n)) }
+        u.otherBytes = Self.fileBytes(root.appendingPathComponent("settings.json")); u.totalBytes = u.databaseBytes + u.contentBytes + u.thumbnailBytes + u.otherBytes; return u
+    }
+    public func cleanupHistory(scope: HistoryCleanupScope, retentionDays: Int, now: Date = Date()) async throws -> HistoryCleanupResult { try await cleanupHistory(scope: scope, retentionInterval: Double(retentionDays) * 86400, now: now) }
+    public func cleanupHistory(scope: HistoryCleanupScope, retentionInterval: TimeInterval, now: Date = Date()) async throws -> HistoryCleanupResult {
+        let before = try await storageUsage(retentionInterval: retentionInterval, now: now); try Task.checkCancellation()
+        let ids: [UUID] = switch scope {
+        case .expired: retentionInterval > 0 ? try unpinnedIDs(olderThan: now.addingTimeInterval(-retentionInterval)) : []
+        case .olderThan(let c): try unpinnedIDs(olderThan: c)
+        case .allUnpinned: try unpinnedIDs(olderThan: nil)
+        case .everything: try db.query("SELECT id FROM clips", read: { UUID(uuidString: SQLiteDB.text($0, 0)) }).compactMap { $0 }
         }
-        for name in ["mica.sqlite", "mica.sqlite-wal", "mica.sqlite-shm"] {
-            usage.databaseBytes += Self.fileBytes(root.appendingPathComponent(name))
-        }
-        usage.otherBytes = Self.fileBytes(root.appendingPathComponent("settings.json"))
-        usage.totalBytes = usage.databaseBytes + usage.contentBytes + usage.thumbnailBytes + usage.otherBytes
-        return usage
+        try delete(ids: ids); let live = Set(try db.query("SELECT id FROM clips", read: { SQLiteDB.text($0, 0) }))
+        for c in try fm.contentsOfDirectory(at: resourceURL(for: "assets"), includingPropertiesForKeys: [.isSymbolicLinkKey]) where UUID(uuidString: c.lastPathComponent) != nil && !live.contains(c.lastPathComponent) { try fm.removeItem(at: c) }
+        cachedAssetBytes = nil; try db.exec("PRAGMA wal_checkpoint(TRUNCATE)"); try db.exec("VACUUM"); try db.exec("PRAGMA wal_checkpoint(TRUNCATE)"); index = nil
+        let after = try await storageUsage(retentionInterval: retentionInterval, now: now); return .init(removedCount: ids.count, freedBytes: max(0, before.totalBytes - after.totalBytes))
     }
 
-    /// Explicit user cleanup also returns freed SQLite pages to the filesystem.
-    /// Automatic expiration deliberately skips VACUUM to keep capture responsive.
-    public func cleanupHistory(scope: HistoryCleanupScope, retentionDays: Int, now: Date = Date()) async throws -> HistoryCleanupResult {
-        let before = try await storageUsage(retentionDays: retentionDays, now: now)
-        try Task.checkCancellation()
-        let ids: [UUID]
-        switch scope {
-        case .expired:
-            if retentionDays > 0 {
-                let cutoff = now.addingTimeInterval(-Double(retentionDays) * 86400)
-                ids = try db.rows("SELECT id FROM clips WHERE MAX(copied,COALESCE(last_used,copied))<? AND NOT EXISTS(SELECT 1 FROM memberships WHERE clip=clips.id)", [.real(cutoff.timeIntervalSince1970)]).compactMap { UUID(uuidString: $0["id"]?.string ?? "") }
-            } else { ids = [] }
-        case .allUnpinned:
-            ids = try db.rows("SELECT id FROM clips WHERE NOT EXISTS(SELECT 1 FROM memberships WHERE clip=clips.id)").compactMap { UUID(uuidString: $0["id"]?.string ?? "") }
-        }
-        try delete(ids: ids)
-        // Clean only resource directories whose owner has already been deleted;
-        // external references and pinned item directories are never traversed.
-        let liveIDs = Set(try db.rows("SELECT id FROM clips").compactMap { $0["id"]?.string })
-        let assets = resourceURL(for: "assets")
-        for child in try fm.contentsOfDirectory(at: assets, includingPropertiesForKeys: [.isSymbolicLinkKey]) {
-            guard UUID(uuidString: child.lastPathComponent) != nil, !liveIDs.contains(child.lastPathComponent) else { continue }
-            try fm.removeItem(at: child)
-        }
-        cachedAssetBytes = nil
-        try db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-        try db.execute("VACUUM")
-        try db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-        let after = try await storageUsage(retentionDays: retentionDays, now: now)
-        return .init(removedCount: ids.count, freedBytes: max(0, before.totalBytes - after.totalBytes))
-    }
-
-    private nonisolated static func fileBytes(_ url: URL) -> Int64 {
-        guard let values = try? url.resourceValues(forKeys: [.fileSizeKey, .isSymbolicLinkKey]), values.isSymbolicLink != true else { return 0 }
-        return Int64(values.fileSize ?? 0)
-    }
-    private nonisolated static func directoryBytes(_ directory: URL) throws -> Int64 {
+    private nonisolated static func fileBytes(_ u: URL) -> Int64 { guard let v = try? u.resourceValues(forKeys: [.fileSizeKey, .isSymbolicLinkKey]), v.isSymbolicLink != true else { return 0 }; return Int64(v.fileSize ?? 0) }
+    private nonisolated static func directoryBytes(_ dir: URL, bucketed: Bool = false) throws -> (Int64, [String: Int64]) {
         let keys: Set<URLResourceKey> = [.isRegularFileKey, .fileSizeKey, .isSymbolicLinkKey]
-        let values: URLResourceValues
-        do { values = try directory.resourceValues(forKeys: keys) }
-        catch where Self.isMissingFile(error) { return 0 }
-        if values.isSymbolicLink == true { return 0 }
-        if values.isRegularFile == true { return Int64(values.fileSize ?? 0) }
-        var bytes: Int64 = 0
-        if let iterator = FileManager.default.enumerator(at: directory, includingPropertiesForKeys: Array(keys)) {
-            for case let url as URL in iterator {
-                try Task.checkCancellation()
-                let values: URLResourceValues
-                do { values = try url.resourceValues(forKeys: keys) }
-                catch where Self.isMissingFile(error) { continue }
-                // FileManager does not descend symbolic links. Calling
-                // skipDescendants on a link can skip the next real directory's
-                // children, depending on enumeration order.
-                if values.isSymbolicLink == true { continue }
-                if values.isRegularFile == true { bytes += Int64(values.fileSize ?? 0) }
+        let v: URLResourceValues; do { v = try dir.resourceValues(forKeys: keys) } catch where isMissingFile(error) { return (0, [:]) }
+        if v.isSymbolicLink == true { return (0, [:]) }; if v.isRegularFile == true { return (Int64(v.fileSize ?? 0), [:]) }
+        let prefix = bucketed ? dir.resolvingSymlinksInPath().path + "/" : ""; var total: Int64 = 0, buckets: [String: Int64] = [:]
+        if let it = FileManager.default.enumerator(at: dir, includingPropertiesForKeys: Array(keys)) {
+            for case let u as URL in it {
+                try Task.checkCancellation(); let cv: URLResourceValues; do { cv = try u.resourceValues(forKeys: keys) } catch where isMissingFile(error) { continue }
+                if cv.isSymbolicLink == true || cv.isRegularFile != true { continue }; let sz = Int64(cv.fileSize ?? 0); total += sz
+                if bucketed { let p = u.resolvingSymlinksInPath().path; if p.hasPrefix(prefix), let sl = p.dropFirst(prefix.count).firstIndex(of: "/") { buckets[String(p.dropFirst(prefix.count)[..<sl]), default: 0] += sz } }
             }
         }
-        return bytes
+        return (total, buckets)
     }
-    private nonisolated static func isMissingFile(_ error: Error) -> Bool {
-        let value = error as NSError
-        return (value.domain == NSCocoaErrorDomain && [NSFileNoSuchFileError, NSFileReadNoSuchFileError].contains(value.code)) ||
-               (value.domain == NSPOSIXErrorDomain && value.code == Int(ENOENT))
-    }
-    public func loadSettings() throws -> MicaSettings {
-        try Task.checkCancellation()
-        let url = root.appendingPathComponent("settings.json")
-        guard fm.fileExists(atPath: url.path) else { return MicaSettings() }
-        return try decoder.decode(MicaSettings.self, from: Data(contentsOf: url))
-    }
-    public func saveSettings(_ settings: MicaSettings) throws {
-        try Task.checkCancellation(); try encoder.encode(settings).write(to: root.appendingPathComponent("settings.json"), options: .atomic) }
-
-    private struct ArchiveAsset: Sendable {
-        let reference: FileReference
-        let source: URL
-        let staged: URL
-        let relativePath: String
-    }
+    private nonisolated static func isMissingFile(_ e: Error) -> Bool { let n = e as NSError; return (n.domain == NSCocoaErrorDomain && [NSFileNoSuchFileError, NSFileReadNoSuchFileError].contains(n.code)) || (n.domain == NSPOSIXErrorDomain && n.code == Int(ENOENT)) }
+    public func loadSettings() throws -> MicaSettings { try Task.checkCancellation(); let u = root.appendingPathComponent("settings.json"); return fm.fileExists(atPath: u.path) ? try decoder.decode(MicaSettings.self, from: Data(contentsOf: u)) : MicaSettings() }
+    public func saveSettings(_ s: MicaSettings) throws { try Task.checkCancellation(); try encoder.encode(s).write(to: root.appendingPathComponent("settings.json"), options: .atomic) }
 
     public func archiveFiles(itemID: UUID) async throws {
-        try Task.checkCancellation()
-        guard let original = try item(id: itemID) else { throw RepositoryError.missingItem }
-        let generation = libraryGeneration
-        let staging = root.deletingLastPathComponent().appendingPathComponent(".mica-archive-\(UUID().uuidString)")
-        var assets: [ArchiveAsset] = []
-        for ref in original.files where ref.archivedPath == nil {
-            guard let source = resolvedFileURL(ref) else { throw RepositoryError.missingFile(ref.name) }
-            let path = "assets/\(itemID.uuidString)/files/\(ref.id.uuidString)/\(source.lastPathComponent)"
-            assets.append(ArchiveAsset(reference: ref, source: source, staged: staging.appendingPathComponent(ref.id.uuidString), relativePath: path))
+        struct Asset: Sendable { let ref: FileReference; let src, staged: URL; let rel: String }
+        try Task.checkCancellation(); guard let orig = try item(id: itemID) else { throw RepositoryError.missingItem }
+        let gen = libraryGeneration, staging = root.deletingLastPathComponent().appendingPathComponent(".mica-archive-\(UUID().uuidString)")
+        let assets: [Asset] = try orig.files.filter { $0.archivedPath == nil }.map { ref in
+            guard let src = resolvedFileURL(ref) else { throw RepositoryError.missingFile(ref.name) }
+            let rel = "assets/\(itemID.uuidString)/files/\(ref.id.uuidString)/\(src.lastPathComponent)"; guard Self.isSafePath(rel) else { throw RepositoryError.unsafePath }
+            return .init(ref: ref, src: src, staged: staging.appendingPathComponent(ref.id.uuidString), rel: rel)
         }
         guard !assets.isEmpty else { return }
-        try fm.createDirectory(at: staging, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        defer { try? fm.removeItem(at: staging) }
-        let prepared = assets
-        // Copy outside the actor and outside the live store. Searches and incoming
-        // clipboard records continue while large files are copied.
-        let copy = Task.detached(priority: .utility) { () throws -> Int64 in
-            var bytes: Int64 = 0
-            for asset in prepared {
-                try Task.checkCancellation()
-                try Self.assertNoLinks(asset.source)
-                try FileManager.default.copyItem(at: asset.source, to: asset.staged)
-                bytes += try Self.directoryBytes(asset.staged)
-            }
-            return bytes
-        }
-        let addedBytes = try await withTaskCancellationHandler {
-            try await copy.value
-        } onCancel: { copy.cancel() }
-        try Task.checkCancellation()
-        guard generation == libraryGeneration else { throw RepositoryError.invalidData("The library changed while files were being archived") }
-        guard var current = try item(id: itemID) else { throw RepositoryError.missingItem }
-        for asset in assets {
-            guard let ref = current.files.first(where: { $0.id == asset.reference.id }),
-                  ref.originalPath == asset.reference.originalPath, ref.archivedPath == nil else {
-                throw RepositoryError.invalidData("A file reference changed while it was being archived")
-            }
-        }
+        try fm.createDirectory(at: staging, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700]); defer { try? fm.removeItem(at: staging) }
+        let copy = Task.detached(priority: .utility) { () throws -> Int64 in var b: Int64 = 0; for a in assets { try Task.checkCancellation(); try Self.assertNoLinks(a.src); try FileManager.default.copyItem(at: a.src, to: a.staged); b += try Self.directoryBytes(a.staged).0 }; return b }
+        let added = try await withTaskCancellationHandler { try await copy.value } onCancel: { copy.cancel() }
+        try Task.checkCancellation(); guard gen == libraryGeneration else { throw RepositoryError.invalidData("The library changed while files were being archived") }
+        guard var cur = try item(id: itemID) else { throw RepositoryError.missingItem }
+        for a in assets { guard let r = cur.files.first(where: { $0.id == a.ref.id }), r.originalPath == a.ref.originalPath, r.archivedPath == nil else { throw RepositoryError.invalidData("A file reference changed while it was being archived") } }
         var moved: [URL] = []
         do {
-            for asset in assets {
-                let destination = resourceURL(for: asset.relativePath)
-                try fm.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
-                try fm.moveItem(at: asset.staged, to: destination); moved.append(destination)
-                if let index = current.files.firstIndex(where: { $0.id == asset.reference.id }) { current.files[index].archivedPath = asset.relativePath }
-            }
-            try Task.checkCancellation()
-            try db.transaction { try save(current) }
-            if let bytes = cachedAssetBytes { cachedAssetBytes = bytes + addedBytes }
-        } catch { for url in moved { try? fm.removeItem(at: url) }; throw error }
+            for a in assets { let dst = resourceURL(for: a.rel); try fm.createDirectory(at: dst.deletingLastPathComponent(), withIntermediateDirectories: true); try fm.moveItem(at: a.staged, to: dst); moved.append(dst); if let i = cur.files.firstIndex(where: { $0.id == a.ref.id }) { cur.files[i].archivedPath = a.rel } }
+            try Task.checkCancellation(); try db.transaction { try save(cur) }; if let b = cachedAssetBytes { cachedAssetBytes = b + added }; syncIndex(cur)
+        } catch { moved.forEach { try? fm.removeItem(at: $0) }; throw error }
     }
     public func relocateFile(itemID: UUID, fileID: UUID, url: URL) throws {
-        try Task.checkCancellation()
-        guard var item = try item(id: itemID), let index = item.files.firstIndex(where: { $0.id == fileID }) else { throw RepositoryError.missingItem }
-        guard fm.fileExists(atPath: url.path) else { throw RepositoryError.missingFile(url.lastPathComponent) }
-        item.files[index].originalPath = url.path; item.files[index].name = url.lastPathComponent
-        item.files[index].bookmark = try? url.bookmarkData(options: [.minimalBookmark], includingResourceValuesForKeys: nil, relativeTo: nil)
-        try db.transaction { try save(item) }
+        try mutateItem(id: itemID) { cur in
+            guard let i = cur.files.firstIndex(where: { $0.id == fileID }) else { throw RepositoryError.missingItem }; guard fm.fileExists(atPath: url.path) else { throw RepositoryError.missingFile(url.lastPathComponent) }
+            cur.files[i].originalPath = url.path; cur.files[i].name = url.lastPathComponent; cur.files[i].bookmark = try? url.bookmarkData(options: [.minimalBookmark], includingResourceValuesForKeys: nil, relativeTo: nil)
+        }
     }
-
+    private func assertDisjoint(_ url: URL) throws -> URL { let u = url.standardizedFileURL.resolvingSymlinksInPath(); guard u != root, !u.path.hasPrefix(root.path + "/"), !root.path.hasPrefix(u.path + "/") else { throw RepositoryError.unsafePath }; return u }
     private nonisolated static func assertNoLinks(_ url: URL) throws {
         let keys: Set<URLResourceKey> = [.isSymbolicLinkKey, .isDirectoryKey, .isRegularFileKey]
-        let values = try url.resourceValues(forKeys: keys)
-        if values.isSymbolicLink == true || (values.isDirectory != true && values.isRegularFile != true) { throw RepositoryError.unsafePath }
-        if values.isDirectory == true, let iterator = FileManager.default.enumerator(at: url, includingPropertiesForKeys: Array(keys)) {
-            for case let child as URL in iterator {
-                let childValues = try child.resourceValues(forKeys: keys)
-                if childValues.isSymbolicLink == true || (childValues.isDirectory != true && childValues.isRegularFile != true) { throw RepositoryError.unsafePath }
+        func chk(_ u: URL) throws -> URLResourceValues { let v = try u.resourceValues(forKeys: keys); if v.isSymbolicLink == true || (v.isDirectory != true && v.isRegularFile != true) { throw RepositoryError.unsafePath }; return v }
+        if try chk(url).isDirectory == true, let it = FileManager.default.enumerator(at: url, includingPropertiesForKeys: Array(keys)) { for case let c as URL in it { _ = try chk(c) } }
+    }
+    private nonisolated static func fileMap(_ dir: URL) throws -> [String: String] {
+        try assertNoLinks(dir); var map: [String: String] = [:]; guard let it = FileManager.default.enumerator(atPath: dir.path) else { throw RepositoryError.incompatibleBackup }
+        for case let rel as String in it {
+            try Task.checkCancellation(); guard isSafePath(rel) else { throw RepositoryError.unsafePath }; let u = dir.appendingPathComponent(rel)
+            if try u.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true, rel != "manifest.json" {
+                let h = try FileHandle(forReadingFrom: u); defer { try? h.close() }; var sha = SHA256(); while let d = try h.read(upToCount: 1024 * 1024), !d.isEmpty { sha.update(data: d) }; map[rel] = hex(sha.finalize())
             }
         }
-    }
-    private nonisolated static func hashFile(_ url: URL) throws -> String {
-        let handle = try FileHandle(forReadingFrom: url); defer { try? handle.close() }
-        var hash = SHA256()
-        while let data = try handle.read(upToCount: 1024 * 1024), !data.isEmpty { hash.update(data: data) }
-        return hash.finalize().map { String(format: "%02x", $0) }.joined()
-    }
-    private nonisolated static func fileMap(_ directory: URL) throws -> [String: String] {
-        try assertNoLinks(directory)
-        var files: [String: String] = [:]
-        // URL enumeration may expand /var to /private/var on macOS. Enumerating
-        // relative paths avoids deriving manifest keys from different aliases.
-        guard let iterator = FileManager.default.enumerator(atPath: directory.path) else { throw RepositoryError.incompatibleBackup }
-        for case let relative as String in iterator {
-            try Task.checkCancellation()
-            guard isSafePath(relative) else { throw RepositoryError.unsafePath }
-            let url = directory.appendingPathComponent(relative)
-            if try url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true, relative != "manifest.json" {
-                files[relative] = try hashFile(url)
-            }
-        }
-        return files
+        return map
     }
     public func exportBackup(to url: URL) throws {
-        try Task.checkCancellation()
-        let destination = url.standardizedFileURL.resolvingSymlinksInPath()
-        guard destination != root, !destination.path.hasPrefix(root.path + "/"), !root.path.hasPrefix(destination.path + "/") else { throw RepositoryError.unsafePath }
-        let staging = destination.deletingLastPathComponent().appendingPathComponent(".mica-backup-\(UUID().uuidString)")
-        try fm.createDirectory(at: staging, withIntermediateDirectories: true)
-        defer { try? fm.removeItem(at: staging) }
-        try db.copy(to: staging.appendingPathComponent("mica.sqlite"))
-        try encoder.encode(loadSettings()).write(to: staging.appendingPathComponent("settings.json"), options: .atomic)
-        let assets = root.appendingPathComponent("assets")
-        try Self.assertNoLinks(assets)
-        try fm.copyItem(at: assets, to: staging.appendingPathComponent("assets"))
-        let manifest = BackupManifest(version: 1, createdAt: Date(), files: try Self.fileMap(staging))
-        try encoder.encode(manifest).write(to: staging.appendingPathComponent("manifest.json"), options: .atomic)
-        try Task.checkCancellation()
-        if fm.fileExists(atPath: destination.path) {
-            let old = destination.deletingLastPathComponent().appendingPathComponent(".mica-old-backup-\(UUID().uuidString)")
-            try fm.moveItem(at: destination, to: old)
-            do { try fm.moveItem(at: staging, to: destination); try? fm.removeItem(at: old) }
-            catch { try? fm.moveItem(at: old, to: destination); throw error }
-        } else { try fm.moveItem(at: staging, to: destination) }
+        try Task.checkCancellation(); let dst = try assertDisjoint(url), st = dst.deletingLastPathComponent().appendingPathComponent(".mica-backup-\(UUID().uuidString)")
+        try fm.createDirectory(at: st, withIntermediateDirectories: true); defer { try? fm.removeItem(at: st) }
+        try db.copy(to: st.appendingPathComponent("mica.sqlite")); try encoder.encode(loadSettings()).write(to: st.appendingPathComponent("settings.json"), options: .atomic)
+        let assets = root.appendingPathComponent("assets"); try Self.assertNoLinks(assets); try fm.copyItem(at: assets, to: st.appendingPathComponent("assets"))
+        try encoder.encode(BackupManifest(version: 1, createdAt: Date(), files: try Self.fileMap(st))).write(to: st.appendingPathComponent("manifest.json"), options: .atomic); try Task.checkCancellation()
+        if fm.fileExists(atPath: dst.path) {
+            let old = dst.deletingLastPathComponent().appendingPathComponent(".mica-old-backup-\(UUID().uuidString)"); try fm.moveItem(at: dst, to: old)
+            do { try fm.moveItem(at: st, to: dst); try? fm.removeItem(at: old) } catch { try? fm.moveItem(at: old, to: dst); throw error }
+        } else { try fm.moveItem(at: st, to: dst) }
     }
-    private func validateBackup(_ directory: URL) throws {
-        try Self.assertNoLinks(directory)
-        let manifestURL = directory.appendingPathComponent("manifest.json")
-        guard let manifestData = try? Data(contentsOf: manifestURL), manifestData.count < 32 * 1024 * 1024, let manifest = try? decoder.decode(BackupManifest.self, from: manifestData), manifest.version == 1 else { throw RepositoryError.incompatibleBackup }
-        guard manifest.files.keys.allSatisfy({ Self.isSafePath($0) && ($0 == "mica.sqlite" || $0 == "settings.json" || $0.hasPrefix("assets/")) }), manifest.files["mica.sqlite"] != nil, manifest.files["settings.json"] != nil else { throw RepositoryError.incompatibleBackup }
-        guard try Self.fileMap(directory) == manifest.files else { throw RepositoryError.incompatibleBackup }
-        _ = try decoder.decode(MicaSettings.self, from: Data(contentsOf: directory.appendingPathComponent("settings.json")))
-        let check = try Database(url: directory.appendingPathComponent("mica.sqlite"), readOnly: true)
-        defer { check.close() }
-        let schemaVersion = try check.rows("PRAGMA user_version").first?["user_version"]?.int ?? 0
-        guard try check.rows("PRAGMA quick_check").first?["quick_check"]?.string == "ok", (1...2).contains(schemaVersion) else { throw RepositoryError.incompatibleBackup }
-        if schemaVersion == 2 { _ = try check.rows("SELECT last_used FROM clips LIMIT 1") }
-        guard try check.rows("PRAGMA foreign_key_check").isEmpty else { throw RepositoryError.incompatibleBackup }
-        _ = try check.rows("SELECT id,body FROM clips_fts LIMIT 1")
-        _ = try check.rows("SELECT id,name,color,position FROM boards LIMIT 1")
-        for row in try check.rows("SELECT id,metadata FROM clips") {
-            let item = try decode(row)
-            guard row["id"]?.string == item.id.uuidString else { throw RepositoryError.incompatibleBackup }
-            let paths = [payloadPath(item.id)] + [item.previewPath].compactMap { $0 } + item.files.compactMap(\.archivedPath)
-            for path in paths {
-                guard Self.isSafePath(path), path.hasPrefix("assets/\(item.id.uuidString)/"), fm.fileExists(atPath: directory.appendingPathComponent(path).path) else { throw RepositoryError.incompatibleBackup }
-            }
-            _ = try decoder.decode([ClipboardRecord].self, from: Data(contentsOf: directory.appendingPathComponent(payloadPath(item.id))))
+    private func validateBackup(_ dir: URL) throws {
+        try Self.assertNoLinks(dir)
+        guard let md = try? Data(contentsOf: dir.appendingPathComponent("manifest.json")), md.count < 32 * 1024 * 1024, let m = try? decoder.decode(BackupManifest.self, from: md), m.version == 1,
+              m.files.keys.allSatisfy({ Self.isSafePath($0) && ($0 == "mica.sqlite" || $0 == "settings.json" || $0.hasPrefix("assets/")) }),
+              m.files["mica.sqlite"] != nil, m.files["settings.json"] != nil, try Self.fileMap(dir) == m.files else { throw RepositoryError.incompatibleBackup }
+        _ = try decoder.decode(MicaSettings.self, from: Data(contentsOf: dir.appendingPathComponent("settings.json")))
+        let chk = try SQLiteDB(url: dir.appendingPathComponent("mica.sqlite"), readOnly: true); defer { chk.close() }
+        let ver = try chk.scalarInt("PRAGMA user_version")
+        guard try chk.scalarText("PRAGMA quick_check") == "ok", (1...2).contains(ver), try chk.query("PRAGMA foreign_key_check", read: { _ in 1 }).isEmpty else { throw RepositoryError.incompatibleBackup }
+        for q in (ver == 2 ? ["SELECT last_used FROM clips LIMIT 1"] : []) + ["SELECT id,body FROM clips_fts LIMIT 1", "SELECT id,name,color,position FROM boards LIMIT 1"] { _ = try chk.query(q, read: { _ in 1 }) }
+        for (idStr, meta) in try chk.query("SELECT id,metadata FROM clips", read: { (SQLiteDB.text($0, 0), SQLiteDB.blob($0, 1)) }) {
+            let item = try decodeItem(meta, lastUsed: nil); guard idStr == item.id.uuidString else { throw RepositoryError.incompatibleBackup }
+            for p in [payloadPath(item.id)] + [item.previewPath].compactMap({ $0 }) + item.files.compactMap(\.archivedPath) { guard Self.isSafePath(p), p.hasPrefix("assets/\(item.id.uuidString)/"), fm.fileExists(atPath: dir.appendingPathComponent(p).path) else { throw RepositoryError.incompatibleBackup } }
+            _ = try decoder.decode([ClipboardRecord].self, from: Data(contentsOf: dir.appendingPathComponent(payloadPath(item.id))))
         }
     }
     public func restoreBackup(from url: URL) throws -> URL {
-        try Task.checkCancellation()
-        let source = url.standardizedFileURL.resolvingSymlinksInPath()
-        guard source != root, !source.path.hasPrefix(root.path + "/"), !root.path.hasPrefix(source.path + "/") else { throw RepositoryError.unsafePath }
-        // Copy first so validation and use operate on the same private snapshot.
-        let parent = root.deletingLastPathComponent()
-        let staging = parent.appendingPathComponent(".mica-restore-\(UUID().uuidString)")
-        try Self.assertNoLinks(source)
-        try fm.copyItem(at: source, to: staging)
-        defer { try? fm.removeItem(at: staging) }
-        try validateBackup(staging)
-        try Task.checkCancellation()
+        try Task.checkCancellation(); let src = try assertDisjoint(url), parent = root.deletingLastPathComponent(), st = parent.appendingPathComponent(".mica-restore-\(UUID().uuidString)")
+        try Self.assertNoLinks(src); try fm.copyItem(at: src, to: st); defer { try? fm.removeItem(at: st) }; try validateBackup(st); try Task.checkCancellation()
         let rollback = parent.appendingPathComponent("Mica-before-restore-\(Int(Date().timeIntervalSince1970))-\(UUID().uuidString.prefix(8)).micabackup")
-        try exportBackup(to: rollback)
-        // The live store is moved aside only after validation and rollback creation.
-        let previous = parent.appendingPathComponent(".mica-previous-\(UUID().uuidString)")
-        try db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-        libraryGeneration += 1
-        db.close()
+        try exportBackup(to: rollback); let prev = parent.appendingPathComponent(".mica-previous-\(UUID().uuidString)")
+        try db.exec("PRAGMA wal_checkpoint(TRUNCATE)"); libraryGeneration += 1; index = nil; db.close()
         do {
-            try fm.moveItem(at: root, to: previous)
-            do { try fm.moveItem(at: staging, to: root) }
-            catch { try fm.moveItem(at: previous, to: root); throw error }
-            db = try Database(url: root.appendingPathComponent("mica.sqlite"))
-            try db.migrate()
-            cachedAssetBytes = nil
-            try? fm.removeItem(at: root.appendingPathComponent("manifest.json"))
-            try? fm.removeItem(at: previous)
-            try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: root.path)
-            return rollback
+            try fm.moveItem(at: root, to: prev)
+            do { try fm.moveItem(at: st, to: root) } catch { try fm.moveItem(at: prev, to: root); throw error }
+            db = try SQLiteDB(url: root.appendingPathComponent("mica.sqlite")); try db.migrate(); cachedAssetBytes = nil
+            try? fm.removeItem(at: root.appendingPathComponent("manifest.json")); try? fm.removeItem(at: prev); try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: root.path); return rollback
         } catch {
-            if fm.fileExists(atPath: previous.path) {
-                try? fm.removeItem(at: root)
-                try? fm.moveItem(at: previous, to: root)
-            }
-            db = try Database(url: root.appendingPathComponent("mica.sqlite"))
-            throw error
+            if fm.fileExists(atPath: prev.path) { try? fm.removeItem(at: root); try? fm.moveItem(at: prev, to: root) }; db = try SQLiteDB(url: root.appendingPathComponent("mica.sqlite")); throw error
         }
     }
 }
